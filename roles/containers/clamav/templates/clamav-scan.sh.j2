@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Managed by Ansible (clamav role) — do not edit by hand.
 # On-demand ClamAV scan via a throwaway container (no resident daemon).
-# Usage: clamav-scan <path> [path...]   |   clamav-scan full
+# Usage: clamav-scan <path> [path...]
+#        clamav-scan full
+#        clamav-scan --from-list <file>   (one path per line; used by catchup)
 set -uo pipefail
 
 LOGFILE="{{ clamav_log_dir }}/scan.log"
@@ -20,12 +22,28 @@ log()  { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOGFILE"; }
 ping() { [ -n "$PING_URL" ] && curl -fsS -m 10 --retry 2 "${PING_URL}$1" >/dev/null 2>&1 || true; }
 push() { [ -n "$PB_CMD" ] && [ -x "$PB_CMD" ] && "$PB_CMD" "$1" "$2" >/dev/null 2>&1 || true; }
 
-[ "$#" -ge 1 ] || { echo "usage: $0 <path...> | full" >&2; exit 64; }
+[ "$#" -ge 1 ] || { echo "usage: $0 <path...> | full | --from-list <file>" >&2; exit 64; }
+
+LIST_MOUNT=()
+
+# Batch mode: a day's worth of new files can be thousands of paths, which would
+# blow past ARG_MAX — and splitting them into chunks would start a container per
+# chunk, reloading the ~0.5 GB signature DB every time. clamscan reads the paths
+# from a file instead: one container, one load, however many files.
+if [ "$1" = "--from-list" ]; then
+  [ "$#" -eq 2 ] || { echo "usage: $0 --from-list <file>" >&2; exit 64; }
+  [ -s "$2" ] || { log "skipped: empty file list"; exit 0; }
+  DESC="$(grep -c . "$2") file(s) from list"
+  LIST_MOUNT=( -v "$2:/tmp/clamav-scanlist:ro" )
+  # Paths in the list are host paths; they resolve inside the container because
+  # every scan root is bind-mounted at its own path (see MOUNTS below).
+  set -- --file-list=/tmp/clamav-scanlist
 
 # "full" → scan every configured root.
-if [ "$1" = "full" ]; then
+elif [ "$1" = "full" ]; then
   set -- {% for m in clamav_scan_mounts %}"{{ m }}" {% endfor %}
 
+  DESC="full: $*"
 else
   # Transmission and the *arrs move/rename a finished download moments after it
   # lands, so a queued path can already be gone by the time we run. Drop those:
@@ -37,9 +55,11 @@ else
     exit 0
   fi
   set -- "${TARGETS[@]}"
+  DESC="$*"
 fi
 
 MOUNTS=( -v "{{ clamav_db_dir }}:/var/lib/clamav:ro" )
+MOUNTS+=( {% raw %}"${LIST_MOUNT[@]+"${LIST_MOUNT[@]}"}"{% endraw %} )
 {% for m in clamav_scan_mounts %}
 MOUNTS+=( -v "{{ m }}:{{ m }}:${MOUNT_MODE}" )
 {% endfor %}
@@ -47,7 +67,7 @@ MOUNTS+=( -v "{{ m }}:{{ m }}:${MOUNT_MODE}" )
 MOUNTS+=( -v "{{ clamav_quarantine_dir }}:/quarantine:rw" )
 {% endif %}
 
-log "scan start: $*"
+log "scan start: $DESC"
 # --entrypoint clamscan bypasses the image's init wrapper (which otherwise
 # swallows clamscan's output and tries to chown the read-only DB mount).
 OUT="$(docker run --rm --entrypoint clamscan "${MOUNTS[@]}" {{ clamav_image }} \

@@ -26,6 +26,7 @@
     - "{{ clamav_db_dir }}"
     - "{{ clamav_log_dir }}"
     - "{{ clamav_quarantine_dir }}"
+    - "{{ clamav_catchup_state_dir }}"
 
 - name: Make the log files writable by both root's cron and the login user
   ansible.builtin.file:
@@ -39,15 +40,6 @@
   loop:
     - scan.log
     - freshclam.log
-  become: true
-
-- name: Drop the old ~/bin copies of the scripts (they now live in {{ clamav_bin_dir }})
-  ansible.builtin.file:
-    path: "{{ ansible_user_dir }}/bin/{{ item }}"
-    state: absent
-  loop:
-    - clamav-scan
-    - clamav-watch
   become: true
 
 - name: Install the on-demand scan script
@@ -102,6 +94,26 @@
     hour: "{{ clamav_freshclam_hour }}"
     weekday: "{{ clamav_freshclam_weekday }}"
     state: present
+  become: true
+
+- name: Install the daily catch-up scan script
+  ansible.builtin.template:
+    src: clamav-catchup.sh.j2
+    dest: "{{ clamav_bin_dir }}/clamav-catchup"
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+- name: Daily catch-up scan of files added outside the watched dirs
+  ansible.builtin.cron:
+    name: "ClamAV catch-up scan"
+    user: root
+    job: "{{ clamav_bin_dir }}/clamav-catchup"
+    minute: "{{ clamav_catchup_minute }}"
+    hour: "{{ clamav_catchup_hour }}"
+    weekday: "{{ clamav_catchup_weekday }}"
+    state: "{{ 'present' if clamav_catchup_enabled else 'absent' }}"
   become: true
 
 - name: Optional weekly full scan (off by default)

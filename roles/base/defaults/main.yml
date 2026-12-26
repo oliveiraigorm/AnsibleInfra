@@ -1,0 +1,10 @@
+---
+# SSH key exchanges sshd may use (also through roles/system): only the hybrid
+# post-quantum ones, best first, so traffic recorded today can't be decrypted
+# later by a quantum computer. Each host keeps the ones its OpenSSH knows:
+# mlkem768x25519 needs 9.9+, the bare sntrup761x25519 name 9.9+, the
+# @openssh.com one 8.5+. The client needs one of them too.
+base_ssh_kex_algorithms:
+  - mlkem768x25519-sha256
+  - sntrup761x25519-sha512
+  - sntrup761x25519-sha512@openssh.com

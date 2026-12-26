@@ -21,3 +21,4 @@ group_vars/*/vault.yml
 # Python / local tooling
 .venv
 __pycache__/
+.ansible/

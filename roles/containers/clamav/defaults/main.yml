@@ -1,12 +1,12 @@
 ---
-container_name: clamav
+clamav_container_name: clamav
 
 # Official ClamAV image (ships clamscan + freshclam). Used on-demand via
 # `docker run --rm` — there is NO long-running container, so idle RAM/CPU is ~0.
 clamav_image: "clamav/clamav:latest"
 
 # Host state layout. The virus DB is persisted (~0.5 GB) so it isn't re-fetched.
-clamav_data_dir: "{{ docker_dir }}/{{ container_name }}"
+clamav_data_dir: "{{ docker_dir }}/{{ clamav_container_name }}"
 clamav_db_dir: "{{ clamav_data_dir }}/db"
 clamav_log_dir: "{{ clamav_data_dir }}/logs"
 clamav_quarantine_dir: "{{ clamav_data_dir }}/quarantine"
@@ -19,25 +19,25 @@ clamav_bin_dir: /usr/local/bin
 # Directories watched for NEW files (scan-on-arrival). inotify is passive — it
 # reads no file contents, just reacts to "file finished writing / moved in".
 clamav_watch_dirs:
-  - "/home/igor/transmission-daemon/downloads"
-  - "/home/igor/mnt/wd-1000/Filmes"
-  - "/home/igor/mnt/wd-1000/Series"
-  - "/home/igor/mnt/sk-1000/Filmes"
-  - "/home/igor/mnt/sk-1000/Series"
-  - "/home/igor/mnt/es-500/Filmes"
-  - "/home/igor/mnt/es-500/Series"
+  - "/home/{{ username }}/transmission-daemon/downloads"
+  - "/home/{{ username }}/mnt/disk1/Movies"
+  - "/home/{{ username }}/mnt/disk1/Series"
+  - "/home/{{ username }}/mnt/disk3/Movies"
+  - "/home/{{ username }}/mnt/disk3/Series"
+  - "/home/{{ username }}/mnt/disk2/Movies"
+  - "/home/{{ username }}/mnt/disk2/Series"
 
 # Roots bind-mounted (read-only, at the same path) into the on-demand scan
 # container so any watched file is reachable for scanning.
 clamav_scan_mounts:
-  - "/home/igor/transmission-daemon/downloads"
-  - "/home/igor/mnt/wd-1000"
-  - "/home/igor/mnt/sk-1000"
-  - "/home/igor/mnt/es-500"
+  - "/home/{{ username }}/transmission-daemon/downloads"
+  - "/home/{{ username }}/mnt/disk1"
+  - "/home/{{ username }}/mnt/disk3"
+  - "/home/{{ username }}/mnt/disk2"
 
 # Skip in-progress / temp files so partial downloads never trigger a scan.
 # Matched against the full path (extended regex). Covers hidden temp dirs
-# (e.g. .calango-tmp/) and common partial-download suffixes.
+# and common partial-download suffixes.
 clamav_ignore_regex: '(/\.|\.part$|\.part-Frag|\.ytdl$|\.!qB$|\.crdownload$|\.tmp$|\.partial$)'
 
 # Coalesce a burst of events (a movie + its sidecars) into one scan after this
@@ -54,10 +54,45 @@ clamav_max_scan_size: "400M"
 clamav_quarantine: false
 
 # Virus-definition refresh (tiny deltas into the DB dir; never touches media).
-# Cron schedule — default daily at 04:30.
-clamav_freshclam_minute: "30"
-clamav_freshclam_hour: "4"
+# Cron schedule — default daily at 01:00, before the scan.
+clamav_freshclam_minute: "0"
+clamav_freshclam_hour: "1"
 clamav_freshclam_weekday: "*"        # "*" = daily; set e.g. "0" for weekly (Sun)
+
+# --- Daily catch-up scan ----------------------------------------------------
+# The watcher above reacts instantly, but only to `clamav_watch_dirs` — the
+# media folders. New files also land in the *other* directories on these disks,
+# and inotify is a poor fit there: a recursive watch over whole large drives
+# is expensive, and it sees nothing at all while a disk is unmounted.
+#
+# So everything else is swept once a day in a single batch: "scan what is new
+# since the last successful run". One scan per day rather than one per file,
+# and because it works off timestamps instead of events it also catches up on
+# whatever landed while a disk was away.
+clamav_catchup_enabled: true
+
+# Roots to sweep. These must be a subset of `clamav_scan_mounts` — the scan
+# container bind-mounts those at their own paths, which is what lets the paths
+# in the batch list resolve inside it.
+clamav_catchup_roots: "{{ clamav_scan_mounts }}"
+
+# Skip the dirs the watcher already scans on arrival, rather than reading them
+# a second time. Set false for a belt-and-braces nightly rescan of those too
+# (useful if you don't trust the watcher to have been up).
+clamav_catchup_skip_watched: true
+
+# Leave files younger than this alone: a download still being written would
+# otherwise be scanned half-finished. The timestamp marker is rewound by the
+# same amount, so these are deferred to the next run, never skipped.
+clamav_catchup_grace_minutes: 10
+
+# Where the per-root "last successful run" timestamps live.
+clamav_catchup_state_dir: "{{ clamav_data_dir }}/catchup"
+
+# Schedule — default daily at 01:30, before the backup jobs.
+clamav_catchup_minute: "30"
+clamav_catchup_hour: "1"
+clamav_catchup_weekday: "*"        # "*" = daily
 
 # Optional weekly full sweep of everything (OFF by default — scan-on-arrival
 # already covers new files, and a full scan is the only thing that re-reads
@@ -76,8 +111,8 @@ clamav_inotify_max_user_watches: 524288
 clamav_infection_ping_url: ""
 
 # Push notification on infection / scan error, via the host's existing
-# `pushbullet <message> [title]` command (already installed at /usr/bin on the
-# thinkpad, token baked in). The push carries the host name + the infected file
+# `pushbullet <message> [title]` command (roles/pushbullet installs it, with the
+# token). The push carries the host name + the infected file
 # paths. Empty = no push. Only fired on trouble — never on a clean scan, so a
 # normal download is silent.
 clamav_pushbullet_cmd: "/usr/bin/pushbullet"

@@ -1,0 +1,71 @@
+---
+- name: Install keepalived
+  ansible.builtin.apt:
+    name: keepalived
+    state: present
+
+- name: Install the failover script and the health check
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/usr/local/bin/{{ item }}"
+    mode: "0755"
+  loop:
+    - failover
+    - failover-check
+
+- name: Create the service definitions directory
+  ansible.builtin.file:
+    path: /etc/failover
+    state: directory
+    mode: "0755"
+
+- name: Install the service definitions
+  ansible.builtin.template:
+    src: "services/{{ item.name }}.sh.j2"
+    dest: "/etc/failover/{{ item.name }}.sh"
+    mode: "0644"
+  loop: "{{ failover_services }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Create the stage directories
+  ansible.builtin.file:
+    path: "{{ failover_stage_dir }}/{{ item.name }}"
+    state: directory
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: "0700"
+  loop: "{{ [{'name': ''}] + failover_services }}"
+  loop_control:
+    label: "{{ item.name or failover_stage_dir }}"
+
+- name: Primary
+  ansible.builtin.include_tasks: primary.yml
+  when: inventory_hostname == failover_primary
+
+- name: Standby
+  ansible.builtin.include_tasks: standby.yml
+  when: inventory_hostname == failover_standby
+
+# Last, so the standby has its services and synced data before it can ever
+# take the address.
+- name: Configure keepalived
+  ansible.builtin.template:
+    src: keepalived.conf.j2
+    dest: /etc/keepalived/keepalived.conf
+    mode: "0644"
+  notify: Reload keepalived
+
+- name: Make sure keepalived is running and enabled
+  ansible.builtin.service:
+    name: keepalived
+    state: started
+    enabled: true
+  when: inventory_hostname == failover_primary or failover_synced | default(false)
+
+- name: Keep keepalived off on the standby until every service has synced
+  ansible.builtin.service:
+    name: keepalived
+    state: stopped
+    enabled: false
+  when: inventory_hostname == failover_standby and not (failover_synced | default(false))

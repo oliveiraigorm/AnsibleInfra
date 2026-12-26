@@ -1,0 +1,29 @@
+---
+# Example values for a small second machine: the standby for the vault
+# and an append-only copy of the backups.
+ansible_become_password: "{{ vault_ansible_become_password }}"
+
+# Failover (roles/failover): this box is the standby.
+failover_interface: eth0
+failover_lan_ip: 192.0.2.20
+failover_priority: 100
+
+# Netdata (roles/containers/netdata): no external drives here, and no check for
+# the vault: on the standby it is stopped by design.
+netdata_claim_token: "{{ vault_netdata_claim_token }}"
+netdata_claim_rooms: "{{ vault_netdata_claim_rooms }}"
+netdata_monitored_mounts: []
+# History in memory only, the last 3 hours: the default on-disk database
+# would wear out an SD card.
+netdata_db_mode: ram
+netdata_db_retention_seconds: 10800
+netdata_http_checks:
+  - name: restic_server
+    # 401: up, asking for the password (roles/containers/restic_server).
+    url: https://localhost:8000/
+    status_accepted: [401]
+    # Self-signed (roles/containers/restic_server); this only checks it's up.
+    tls_skip_verify: true
+
+# Healthchecks.io: pinged every 30 min (roles/base).
+up_healthcheck_id: your-standby-up-healthchecks-id

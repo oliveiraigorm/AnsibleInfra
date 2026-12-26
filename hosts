@@ -1,10 +1,15 @@
 [all]
-thinkpad.local ansible_host=192.168.1.100
-ally ansible_host=10.0.0.100
-mac ansible_host=10.0.0.101
+server ansible_host=192.0.2.10
+standby ansible_host=192.0.2.20
+# workstation: ansible_host and the connection are in host_vars/workstation/vars.yml.
+workstation
+laptop ansible_host=192.0.2.50
 
-[thinkpad]
-thinkpad.local
+[servers]
+server
 
-[nodes]
-ally ansible_host=10.0.0.100
+# Failover pair for the vault (roles/failover, group_vars/failover). With only
+# one server, leave this group and standby out.
+[failover]
+server
+standby

@@ -1,25 +1,68 @@
 ---
 - name: Create Caddy config directory
-  file:
-    path: "{{ docker_dir }}/{{ container_name }}"
+  ansible.builtin.file:
+    path: "{{ docker_dir }}/{{ caddy_container_name }}"
     state: directory
+    mode: "0775"
+
+# The custom binary (DNS providers, Sablier). The failover standby builds one
+# too, with only the Cloudflare plugin (roles/failover/tasks/standby.yml).
+- name: Build Caddy with its plugins
+  ansible.builtin.include_tasks: build.yml
+
+# home_domain and *.home_domain point at the LAN address, so the sites stay
+# LAN/VPN only. DNS only (grey cloud): Cloudflare can't proxy a private address.
+- name: Point the home names at the LAN address (Cloudflare DNS)
+  community.general.cloudflare_dns:
+    zone: "{{ caddy_dns_zone }}"
+    record: "{{ item }}"
+    type: A
+    value: "{{ lan_host }}"
+    proxied: false
+    solo: true
+    api_token: "{{ cloudflare_dns_api_token }}"
+  loop:
+    - "{{ home_domain }}"
+    - "*.{{ home_domain }}"
+
+# The failover services' names (failover_names in group_vars/failover) point
+# at the floating address instead, so they follow it to the standby, which
+# serves them with its own certificate (roles/failover).
+- name: Point the failover names at the floating address (Cloudflare DNS)
+  community.general.cloudflare_dns:
+    zone: "{{ caddy_dns_zone }}"
+    record: "{{ failover_names[item.name] }}.{{ home_domain }}"
+    type: A
+    value: "{{ failover_vip }}"
+    proxied: false
+    solo: true
+    api_token: "{{ cloudflare_dns_api_token }}"
+  loop: "{{ failover_services | default([]) | selectattr('name', 'in', failover_names | default({})) | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: failover_vip is defined
 
 - name: Copy Caddyfile
-  template:
+  ansible.builtin.template:
     src: Caddyfile.j2
-    dest: "{{ docker_dir }}/{{ container_name }}/Caddyfile"
-  register: caddyfile
+    dest: "{{ docker_dir }}/{{ caddy_container_name }}/Caddyfile"
+    # It holds the DNS token. Caddy runs as root in its container.
+    mode: "0600"
+  register: caddy_caddyfile
 
 - name: Make sure the Caddy container is created and running
-  docker_container:
-    name: "{{ container_name }}"
-    image: caddy:latest
-    pull: yes
+  community.docker.docker_container:
+    name: "{{ caddy_container_name }}"
+    image: caddy:2
+    pull: true
     state: started
     restart_policy: unless-stopped
     network_mode: host
     volumes:
-      - "{{ docker_dir }}/{{ container_name }}/Caddyfile:/etc/caddy/Caddyfile"
-      - "{{ docker_dir }}/{{ container_name }}/data:/data"
-      - "{{ docker_dir }}/{{ container_name }}/config:/config"
-    restart: "{{ caddyfile.changed }}"
+      - "{{ docker_dir }}/{{ caddy_container_name }}/Caddyfile:/etc/caddy/Caddyfile"
+      - "{{ docker_dir }}/{{ caddy_container_name }}/data:/data"
+      - "{{ docker_dir }}/{{ caddy_container_name }}/config:/config"
+      # /usr/local/bin is ahead of /usr/bin on the image's PATH, so this
+      # binary (with the DNS providers) runs instead of the stock one.
+      - "{{ caddy_bin_dir }}:/usr/local/bin:ro"
+    restart: "{{ caddy_caddyfile.changed or caddy_build is changed }}"

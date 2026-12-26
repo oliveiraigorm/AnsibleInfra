@@ -1,0 +1,16 @@
+---
+# Everything is allowed from these. The LAN, IPv6 link-local, and the Docker
+# bridges, so containers still reach the host-network services (Caddy, netdata,
+# UniFi).
+firewall_trusted_networks:
+  - "{{ lan_network }}"
+  - fe80::/10
+  - 172.16.0.0/12
+
+# Everything is allowed in on, and routed through, these.
+firewall_trusted_interfaces:
+  - tailscale0
+
+# Open to everyone, as {port: 443, proto: tcp}. Nothing is: every site is
+# LAN/VPN only, and certificates use the DNS-01 challenge.
+firewall_public_ports: []

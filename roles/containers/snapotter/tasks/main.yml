@@ -1,0 +1,35 @@
+---
+- name: Add snapotter directory
+  ansible.builtin.file:
+    path: "{{ docker_dir }}/{{ snapotter_container_name }}"
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: "0755"
+    state: directory
+
+- name: Add snapotter data directory
+  ansible.builtin.file:
+    path: "{{ docker_dir }}/{{ snapotter_container_name }}/data"
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: "0755"
+    state: directory
+
+- name: "Make sure the container is created and running: {{ snapotter_container_name }}"
+  community.docker.docker_container:
+    name: "{{ snapotter_container_name }}"
+    image: snapotter/snapotter:latest
+    pull: true
+    state: 'started'
+    # Loopback only: with AUTH_ENABLED=false the app has no login of its own,
+    # so it must only be reachable through Caddy (LAN/VPN only).
+    ports:
+      - "127.0.0.1:{{ snapotter_port }}:1349"
+    volumes:
+      - "{{ docker_dir }}/{{ snapotter_container_name }}/data:/data"
+    restart_policy: unless-stopped
+    env:
+      SNAPOTTER_TELEMETRY: "0"
+      AUTH_ENABLED: "false"
+    memory: "2g"
+    cpus: 2.0

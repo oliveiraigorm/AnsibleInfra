@@ -17,7 +17,6 @@
 
 .NOTES
     Source repo: https://github.com/sebaxakerhtc/rdpwrap.ini
-    Maintained alongside infra at: ~/infra/windows-scripts/rdpwrap-autoupdate/
 #>
 
 [CmdletBinding()]

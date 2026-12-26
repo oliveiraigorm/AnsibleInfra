@@ -1,3 +1,27 @@
 ---
-container_name: homer
+homer_container_name: homer
 homer_port: 8095
+
+# config.yml is the dashboard on {{ home_domain }}; config-lan.yml has the same
+# tiles with https://<lan host>:<port> links (Caddy, see lan_https_ports in
+# host_vars), and Caddy serves it on https://<lan host>. Both names are
+# LAN/VPN only.
+homer_links:
+  plex:
+    public: "https://plex.{{ home_domain }}"
+    lan: "https://{{ lan_host }}:{{ lan_https_ports.plex }}/web"
+  immich:
+    public: "https://photos.{{ home_domain }}"
+    lan: "https://{{ lan_host }}:{{ lan_https_ports.immich }}"
+  snapotter:
+    public: "https://snapotter.{{ home_domain }}"
+    lan: "https://{{ lan_host }}:{{ lan_https_ports.snapotter }}"
+  netdata:
+    public: "https://netdata.{{ home_domain }}"
+    lan: "https://{{ lan_host }}:{{ lan_https_ports.netdata }}"
+  unifi:
+    public: "https://unifi.{{ home_domain }}"
+    lan: "https://{{ lan_host }}:{{ lan_https_ports.unifi }}"
+  vaultwarden:
+    public: "https://{{ home_domain }}/vault/"
+    lan: "{{ vaultwarden_domain | default('https://' ~ lan_host ~ '/vault') }}"

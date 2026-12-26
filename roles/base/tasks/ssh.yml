@@ -1,0 +1,39 @@
+---
+# SSH access: the public key, then key-only login. Used by this role and by
+# roles/system.
+- name: Install the public SSH key
+  ansible.posix.authorized_key:
+    user: "{{ username }}"
+    state: present
+    key: "{{ ssh_public_key }}"
+
+# Post-quantum SSH key exchange only (base_ssh_kex_algorithms).
+- name: List the key exchanges this OpenSSH supports
+  ansible.builtin.command: ssh -Q kex
+  register: base_ssh_kex_supported
+  changed_when: false
+  check_mode: false
+
+- name: Check that some post-quantum key exchange is supported
+  ansible.builtin.assert:
+    that: base_ssh_kex_algorithms | select('in', base_ssh_kex_supported.stdout_lines) | list | length > 0
+    fail_msg: "OpenSSH here supports none of {{ base_ssh_kex_algorithms | join(', ') }}"
+    quiet: true
+
+# Runs after the key is in place, so key-only login still gets in. A drop-in,
+# not sshd_config: Debian and Ubuntu include sshd_config.d/ at the top and the
+# first value sshd reads wins, so a line in sshd_config loses to, for example,
+# cloud-init's 50-cloud-init.conf (PasswordAuthentication yes).
+- name: Harden sshd
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/10-hardening.conf
+    content: |
+      # {{ ansible_managed }} (roles/base).
+      PermitRootLogin no
+      PasswordAuthentication no
+      KexAlgorithms {{ base_ssh_kex_algorithms | select('in', base_ssh_kex_supported.stdout_lines) | join(',') }}
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "sshd -t -f %s"
+  notify: Restart ssh

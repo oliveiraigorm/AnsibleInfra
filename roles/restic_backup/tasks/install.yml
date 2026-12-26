@@ -1,6 +1,6 @@
 ---
 - name: Download restic
-  get_url:
+  ansible.builtin.get_url:
     url: "https://github.com/restic/restic/releases/download/v{{ restic_version }}/restic_{{ restic_version }}_linux_amd64.bz2"
     dest: "/tmp/restic.bz2"
     mode: '0644'
@@ -9,29 +9,45 @@
 #   community.general.homebrew:
 #     name: restic
 #     state: present
-#   when: ansible_os_family == "Darwin"
+#   when: ansible_facts['os_family'] == "Darwin"
 
+# Without bunzip2, the redirect leaves an empty /usr/local/bin/restic. That runs
+# as a no-op and exits 0, so a backup would "succeed" without running restic.
+- name: Ensure bzip2 is installed
+  become: true
+  ansible.builtin.package:
+    name: bzip2
+    state: present
+
+# Extract to a temp file and move it into place only when that worked, so a
+# failure never leaves a partial binary behind. No `creates:`: this file only
+# runs when main.yml found no working restic, and a broken one must be replaced.
 - name: Extract restic (bunzip2 + rename)
   become: true
-  shell: |
-    bunzip2 -c /tmp/restic.bz2 > /usr/local/bin/restic
-    chmod +x /usr/local/bin/restic
+  ansible.builtin.shell: |
+    set -euo pipefail
+    bunzip2 -c /tmp/restic.bz2 > /usr/local/bin/restic.tmp
+    test -s /usr/local/bin/restic.tmp
+    chmod 0755 /usr/local/bin/restic.tmp
+    mv /usr/local/bin/restic.tmp /usr/local/bin/restic
   args:
-    creates: "/usr/local/bin/restic"
+    executable: /bin/bash
+  changed_when: true
 
-- name: make sure bin is in PATH
+- name: Make sure bin is in PATH
   ansible.builtin.lineinfile:
-    path: "{{ ansible_user_dir }}/.bashrc"
+    path: "{{ ansible_facts['user_dir'] }}/.bashrc"
     line: 'export PATH=$PATH:$HOME/bin'
     regexp: '^export PATH=.*\$HOME/bin'
     state: present
 
 - name: Verify restic
-  shell: restic version
-  register: restic_version_check
+  ansible.builtin.command: /usr/local/bin/restic version
+  register: restic_backup_version_check
   changed_when: false
+  failed_when: not restic_backup_version_check.stdout.startswith('restic ')
 
 - name: Cleanup temp file
-  file:
+  ansible.builtin.file:
     path: "/tmp/restic.bz2"
     state: absent

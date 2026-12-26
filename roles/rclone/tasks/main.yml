@@ -1,0 +1,53 @@
+---
+- name: Check if rclone is already installed
+  ansible.builtin.command: which rclone
+  register: rclone_check
+  changed_when: false
+  failed_when: false
+
+# apt's packaged rclone lags badly behind upstream, and the OAuth flow of
+# some providers benefits from a current client - use the official installer instead.
+- name: Install rclone
+  ansible.builtin.shell: set -o pipefail && curl -fsS https://rclone.org/install.sh | bash  # noqa: command-instead-of-module
+  args:
+    executable: /bin/bash
+    creates: /usr/bin/rclone
+  when: rclone_check.rc != 0
+
+- name: Create rclone config directory
+  ansible.builtin.file:
+    path: "/home/{{ username }}/.config/rclone"
+    state: directory
+    owner: "{{ username }}"
+    mode: '0700'
+
+# Seed only: rclone rewrites rclone.conf itself whenever it refreshes an OAuth
+# token, so the vaulted copy is always older than the live file. Overwriting it
+# on every run would roll the token back and break the copies
+# (invalid_grant). force: false deploys it only on a fresh machine.
+# To re-authorize: rclone config reconnect cloud:
+- name: Deploy rclone configuration (only if missing)
+  ansible.builtin.copy:
+    content: "{{ rclone_conf }}"
+    dest: "/home/{{ username }}/.config/rclone/rclone.conf"
+    owner: "{{ username }}"
+    mode: '0600'
+    force: false
+  no_log: true
+  when: rclone_conf | length > 0
+
+# mode 0777, matching roles/mounts' folders on these same NTFS-mounted
+# drives: ntfs-3g doesn't honor Unix permission bits and always reports
+# directories back as 0777 regardless of what's requested, so anything
+# stricter here would show as "changed" on every single run.
+- name: Create the cloud mirror and trash directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: '0777'
+  loop:
+    - "{{ cloud_mirror_base_dir }}"
+    - "{{ cloud_trash_dir }}"
+  when: cloud_mirror_base_dir is defined

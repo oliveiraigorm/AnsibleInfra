@@ -1,0 +1,10 @@
+# {{ ansible_managed }} (roles/mounts). Docker starts after these drives are
+# mounted. A container that starts first sees an empty folder, even when the
+# drive is mounted later.
+#
+# Only After=, never Requires= or RequiresMountsFor=: when a drive is missing
+# or its mount fails, Docker starts without it.
+[Unit]
+{% for drive in mounts_drives if drive.docker_waits | default(false) %}
+After={{ ('home/' ~ username ~ '/mnt/' ~ drive.name) | replace('-', '\\x2d') | replace('/', '-') }}.mount
+{% endfor %}

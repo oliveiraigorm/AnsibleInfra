@@ -14,4 +14,7 @@ jobs:
     # redirect to a login/400 when healthy)
     not_follow_redirects: yes
     status_accepted: {{ c.status_accepted | default([200]) }}
+{% if c.tls_skip_verify | default(false) %}
+    tls_skip_verify: yes
+{% endif %}
 {% endfor %}

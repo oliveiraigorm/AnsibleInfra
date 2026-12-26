@@ -1,23 +1,26 @@
 ---
 - name: Create Scrutiny config directory
-  file:
-    path: "{{ docker_dir }}/{{ container_name }}/config"
+  ansible.builtin.file:
+    path: "{{ docker_dir }}/{{ scrutiny_container_name }}/config"
     state: directory
+    mode: "0775"
 
 - name: Copy Scrutiny configuration
-  template:
+  ansible.builtin.template:
     src: scrutiny.yaml.j2
-    dest: "{{ docker_dir }}/{{ container_name }}/config/scrutiny.yaml"
+    dest: "{{ docker_dir }}/{{ scrutiny_container_name }}/config/scrutiny.yaml"
+    # It holds the Pushbullet token. Scrutiny runs as root in its container.
+    mode: "0600"
   register: scrutiny_config
 
-- name: Make sure the {{ container_name }} container is created and running
-  docker_container:
-    name: "{{ container_name }}"
+- name: "Make sure the container is created and running: {{ scrutiny_container_name }}"
+  community.docker.docker_container:
+    name: "{{ scrutiny_container_name }}"
     image: ghcr.io/analogj/scrutiny:master-omnibus
-    pull: yes
+    pull: true
     state: started
     restart_policy: unless-stopped
-    recreate: yes
+    recreate: true
     capabilities:
       - SYS_RAWIO
     env:
@@ -26,18 +29,19 @@
       # bundled collector must hit the same prefix or its API calls fall
       # through to the SPA fallback and fail with "invalid character '<'".
       COLLECTOR_API_ENDPOINT: "http://localhost:8080/scrutiny"
+    # Loopback only: Caddy (with basic_auth) is the only way in.
     ports:
-      - "8082:8080"
+      - "127.0.0.1:8082:8080"
     volumes:
       - /run/udev:/run/udev:ro
       # Mount the host device tree and allow all block devices via cgroup rules
       # instead of pinning /dev/sdX names. Letters get reshuffled on reboot,
-      # which left the container referencing a device that no longer existed and
-      # stopped it from starting; this way smartctl --scan finds the disks
+      # and a pinned name that no longer exists stops the container from
+      # starting; this way smartctl --scan finds the disks
       # dynamically each boot.
       - /dev:/dev
-      - "{{ docker_dir }}/{{ container_name }}/config:/opt/scrutiny/config"
-      - "{{ docker_dir }}/{{ container_name }}/influxdb:/opt/scrutiny/influxdb"
+      - "{{ docker_dir }}/{{ scrutiny_container_name }}/config:/opt/scrutiny/config"
+      - "{{ docker_dir }}/{{ scrutiny_container_name }}/influxdb:/opt/scrutiny/influxdb"
     device_cgroup_rules:
       - 'b 8:* rmw'    # SCSI/SATA/USB disks (sd*)
-      - 'b 259:* rmw'  # NVMe disks (nvme*), if any are added later
+      - 'b 259:* rmw'  # NVMe disks (nvme*)

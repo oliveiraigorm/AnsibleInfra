@@ -1,0 +1,33 @@
+---
+# Failover of the server's vault to a standby machine, behind one floating
+# address. See roles/failover/README.md.
+#
+# keepalived keeps the address on the server while the server's copies of the
+# services below answer; if one stops answering, the standby takes the address and
+# starts its own copies, from the last sync.
+#
+# A free address on the LAN, outside the router's DHCP range.
+failover_vip: 192.0.2.30
+failover_router: 192.0.2.1
+failover_vrid: 51
+failover_primary: server
+failover_standby: standby
+
+# Each name is a template in roles/failover/templates/services/ (its
+# containers, and how to export and import its data) and an existing role
+# that deploys it. Synced from the primary every sync_minutes.
+# The primary gives up the address when any of them stops answering.
+failover_services:
+  - name: vaultwarden
+    sync_minutes: 5
+
+# Names under home_domain that follow the floating address, by service: their
+# DNS points at failover_vip and both boxes serve them with a real
+# certificate, so the apps can use https://vault.<home_domain> and keep
+# working after a failover.
+failover_names:
+  vaultwarden: vault
+
+# Vaultwarden's own address (DOMAIN): links it builds (Send, attachments) and
+# passkey logins use it. The failover name, so they follow the vault to the standby.
+vaultwarden_domain: "https://{{ failover_names.vaultwarden }}.{{ home_domain }}/vault"

@@ -1,60 +1,129 @@
 ---
 - name: Check if Docker is installed
-  command: docker --version
+  ansible.builtin.command: docker --version
   register: docker_check
-  ignore_errors: yes
+  changed_when: false
+  failed_when: false
+  check_mode: false
 
-- name: Install Docker if not present using official script
+- name: Download the official Docker install script
   when: docker_check.rc != 0
-  become: yes
-  ansible.builtin.shell: |
-    curl -fsSL https://get.docker.com -o get-docker.sh
-    sh get-docker.sh
-  args:
-    executable: /bin/bash
+  ansible.builtin.get_url:
+    url: https://get.docker.com
+    dest: /tmp/get-docker.sh
+    mode: "0755"
+
+- name: Install Docker with the official script
+  when: docker_check.rc != 0
+  become: true
+  ansible.builtin.command: sh /tmp/get-docker.sh
+  changed_when: true
 
 - name: Ensure group docker exists
-  group:
+  ansible.builtin.group:
     name: docker
     state: present
 
-- name: Add user "{{ username }}" to group docker
-  user:
+- name: "Add the user to the docker group: {{ username }}"
+  ansible.builtin.user:
     name: '{{ username }}'
     groups:
       - docker
-    append: yes
+    append: true
 
-- name: Install Docker Module for Python
-  pip:
+# Debian 12+ and Ubuntu 24.04+ mark the system Python as externally managed, so
+# pip refuses to install into it; use the distro package there.
+- name: Install Docker Module for Python (pip)
+  ansible.builtin.pip:
     name: docker
+  when: not docker_python_from_apt
+
+- name: Install Docker Module for Python (apt)
+  ansible.builtin.apt:
+    name: python3-docker
+    state: present
+  when: docker_python_from_apt
+
+# Without the userland proxy, published ports are plain iptables DNAT, so
+# containers see the real client IP instead of the bridge gateway
+# (172.17.0.1). Plex on the bridge network needs this for its logs, and for
+# LAN detection, to name the real client.
+#
+# The log limit is for containers created afterwards; the others keep what
+# they were created with (Docker's default: no limit).
+#
+# Docker reads both settings only when it starts, and a restart stops every
+# container. So a changed file does not restart Docker (see docker_restart).
+- name: Configure the Docker daemon
+  become: true
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    content: |
+      {
+        "userland-proxy": false,
+        "log-driver": "json-file",
+        "log-opts": {
+          "max-size": "{{ docker_log_max_size }}",
+          "max-file": "{{ docker_log_max_file }}"
+        }
+      }
+    mode: "0644"
+    validate: "dockerd --validate --config-file %s"
+  register: docker_daemon_config
+
+- name: Say that the new Docker settings wait for a restart
+  ansible.builtin.debug:
+    msg: >-
+      /etc/docker/daemon.json changed. Docker uses it after its next restart,
+      which stops every container: roles/docker/README.md has the steps.
+  when:
+    - docker_daemon_config is changed
+    - docker_check.rc == 0
+    - not (docker_restart | bool)
+
+# A task, not a handler: docker_restart must also work when the file was
+# changed by an earlier run. A new install has no containers to stop.
+- name: Restart Docker (only when asked, or on a new install)
+  become: true
+  ansible.builtin.service:
+    name: docker
+    state: restarted
+  when: (docker_restart | bool) or (docker_check.rc != 0 and docker_daemon_config is changed)  # noqa: no-handler
 
 - name: Make sure Docker is running and enabled
-  service:
+  ansible.builtin.service:
     name: docker
     state: started
-    enabled: yes
-
-- name: Get a list of containers
-  delegate_to: localhost
-  become: no
-  find:
-    paths:
-      - "../roles/containers/media"
-    file_type: directory
-    recurse: no
-  register: containers
+    enabled: true
 
 - name: Chmod the data folder
-  become: yes
-  file:
+  become: true
+  ansible.builtin.file:
     dest: "{{ docker_dir }}"
     state: directory
     owner: "{{ username }}"
     mode: "0775"
     group: "users"
-    recurse: yes
+    # Top level only: a recursive chmod 0775 makes embedded Postgres data dirs
+    # (e.g. snapotter's) group-writable, and Postgres then refuses to start.
+    recurse: false
 
 - name: Create a container default network
-  docker_network:
+  community.docker.docker_network:
     name: docker_default
+
+# Every image update leaves the old image behind (untagged), and in time they
+# fill the disk. Weekly, remove the untagged images and the build cache a week
+# old. Not `-a`: that would also remove tagged images no container uses,
+# like caddy:2-builder, which the Caddy role compares to decide on a rebuild.
+- name: Weekly cleanup of old Docker images and build cache
+  ansible.builtin.cron:
+    name: "Docker cleanup"
+    user: "{{ ansible_user }}"
+    weekday: "0"
+    hour: "4"
+    minute: "30"
+    job: >-
+      docker image prune -f --filter "until=168h" >/dev/null 2>&1;
+      docker builder prune -af --filter "until=168h" >/dev/null 2>&1
+    state: present

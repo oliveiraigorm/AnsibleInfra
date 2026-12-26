@@ -1,0 +1,39 @@
+# {{ ansible_managed }}
+# The standby serves only the failover services, on the floating address.
+# The address's certificates come from the same internal CA as the server's
+# Caddy (root copied over by roles/failover), so clients that trust the server
+# trust it too. The failover names (failover_names, DNS at the floating
+# address) get Let's Encrypt ones through Cloudflare DNS-01, like the server.
+{
+	skip_install_trust
+	acme_dns cloudflare {{ cloudflare_dns_api_token }}
+}
+
+http://{{ failover_vip }}{% for s in failover_services if s.name in failover_names %}, http://{{ failover_names[s.name] }}.{{ home_domain }}{% endfor %} {
+	redir https://{host}{uri} permanent
+}
+
+# Vaultwarden
+https://{{ failover_vip }}, {{ failover_names.vaultwarden }}.{{ home_domain }} {
+	encode zstd gzip
+	redir / /vault/ 308
+	redir /vault /vault/ 308
+	# The apps can use the bare name (https://vault.{{ home_domain }}):
+	# Vaultwarden lives under /vault (its DOMAIN), so other paths get the
+	# prefix. The web vault's own links already carry it.
+	@no_vault_prefix not path /vault /vault/*
+	rewrite @no_vault_prefix /vault{uri}
+	handle /vault* {
+		reverse_proxy localhost:{{ vaultwarden_port | default(8097) }}
+	}
+	handle {
+		respond "Not found" 404
+	}
+}
+
+# Any other *.{{ home_domain }} name. Makes Caddy get one wildcard certificate
+# that the name above uses, as on the server, so the public certificate logs
+# don't list it. Their DNS still points at the server's LAN address.
+*.{{ home_domain }} {
+	respond "Not found" 404
+}

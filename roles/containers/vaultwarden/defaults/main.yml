@@ -1,0 +1,11 @@
+---
+vaultwarden_container_name: vaultwarden
+vaultwarden_port: 8097
+
+# Served under /vault (Caddy), so DOMAIN carries the subpath - that's how
+# Vaultwarden learns its prefix. The failover pair overrides it
+# (group_vars/failover).
+vaultwarden_domain: "https://{{ lan_host }}/vault"
+
+# Accounts are created by invite from /vault/admin instead.
+vaultwarden_signups_allowed: false

@@ -1,16 +1,37 @@
 #!/bin/bash
 set -euo pipefail
-RESTIC_PASSWD="{{ ansible_user_dir }}/.restic/.restic_passwd"
-RESTIC_EXCLUDE_FILE="{{ ansible_user_dir }}/.restic/.restic_exclude"
+RESTIC_PASSWD="{{ ansible_facts['user_dir'] }}/.restic/.restic_passwd"
+RESTIC_EXCLUDE_FILE="{{ ansible_facts['user_dir'] }}/.restic/.restic_exclude"
 BACKUP_REPO="{{ restic_backup_repository }}"
-KEEP_OPTIONS="--keep-hourly 2 --keep-daily 6 --keep-weekly 3 --keep-monthly 1"
-HOST_TAG="{{ ansible_hostname }}"
+# Two months of weekly and a year of monthly snapshots: a mistake noticed late
+# can still be undone.
+KEEP_OPTIONS="--keep-hourly 2 --keep-daily 7 --keep-weekly 8 --keep-monthly 12"
+HOST_TAG="{{ ansible_facts['hostname'] }}"
 HEALTHCHECK_URL="{{ healthcheck_url }}"
 
 FAILURE=0
 LOGFILE="/tmp/restic-backup.log"
 
 exec >> "$LOGFILE" 2>&1
+
+# Report the real outcome to Healthchecks.io however the script ends: a step
+# that set FAILURE, or a command that made `set -e` stop the script. A failure
+# goes to /fail at once (with the end of this run's log), so the alert does
+# not wait for the grace period to run out.
+RUN_START_LINE=$(( $(wc -l < "$LOGFILE") + 1 ))
+finish() {
+    local rc=$?
+    [ "$rc" -eq 0 ] && rc=$FAILURE
+    echo "=== Backup finished: $(date) (exit $rc) ==="
+    if [ "$rc" -eq 0 ]; then
+        curl -fsS --retry 3 "$HEALTHCHECK_URL" >/dev/null 2>&1 || true
+    else
+        tail -n +"$RUN_START_LINE" "$LOGFILE" | tail -n 100 \
+            | curl -fsS --retry 3 --data-binary @- "$HEALTHCHECK_URL/fail" >/dev/null 2>&1 || true
+    fi
+    exit "$rc"
+}
+trap finish EXIT
 
 echo "=== Backup started: $(date) on $HOST_TAG ==="
 curl -fsS --retry 3 "$HEALTHCHECK_URL/start" >/dev/null 2>&1 || true
@@ -28,7 +49,7 @@ fi
 # Uncompressed .sql is friendlier to restic's content-defined chunking (small
 # DB diffs → tiny incremental snapshots) — restic will compress internally.
 {% if restic_backup_pg_dump_dbs is defined and restic_backup_pg_dump_dbs %}
-PG_DUMP_DIR="{{ ansible_user_dir }}/backups/db"
+PG_DUMP_DIR="{{ ansible_facts['user_dir'] }}/backups/db"
 mkdir -p "$PG_DUMP_DIR"
 {% for db in restic_backup_pg_dump_dbs %}
 echo "pg_dump {{ db }} → $PG_DUMP_DIR/{{ db }}.sql"
@@ -44,36 +65,74 @@ fi
 {% endfor %}
 {% endif %}
 
-# Loop over each source path and backup individually with its key as tag
-{% for service, path in restic_backup_source_paths.items() %}
-echo "Backing up {{ service }}: {{ path }}"
-/usr/local/bin/restic -p "$RESTIC_PASSWD" -r "$BACKUP_REPO" \
+# Pre-backup: Vaultwarden's own SQLite backup (a consistent copy, unlike the
+# live db.sqlite3 + WAL) into its data dir. Only the newest copy is kept -
+# restic has the history.
+{% if 'vaultwarden' in restic_backup_source_paths %}
+VW_DATA_DIR="{{ docker_dir }}/vaultwarden/data"
+echo "vaultwarden backup → $VW_DATA_DIR"
+if docker exec vaultwarden /vaultwarden backup; then
+    ls -1t "$VW_DATA_DIR"/db_*.sqlite3 | tail -n +2 | xargs -r rm -f
+else
+    echo "vaultwarden backup FAILED"
+    FAILURE=1
+fi
+{% endif %}
+
+# Pre-backup: refresh the GitHub mirrors (roles/git_mirror). A failure still
+# backs up whatever the mirrors hold, and marks the run failed.
+{% if 'github' in restic_backup_source_paths %}
+echo "git mirror → {{ git_mirror_dir }}"
+if ! "{{ git_mirror_script }}"; then
+    echo "git mirror FAILED"
+    FAILURE=1
+fi
+{% endif %}
+
+# Loop over each source path and backup individually with its key as tag. A
+# source that fails marks the run failed; the others are still backed up.
+# restic itself exits 0 when only some of a source's paths are missing, so
+# each path is checked first (-L: restic does back up a dangling symlink).
+{% for service, paths in restic_backup_source_paths.items() %}
+echo "Backing up {{ service }}:" {{ paths | map('quote') | join(' ') }}
+for path in {{ paths | map('quote') | join(' ') }}; do
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        echo "{{ service }} path MISSING: $path"
+        FAILURE=1
+    fi
+done
+if ! /usr/local/bin/restic -p "$RESTIC_PASSWD" -r "$BACKUP_REPO" \
     --host "$HOST_TAG" \
     --tag "{{ service }}" \
     --exclude-caches \
     --exclude-file="$RESTIC_EXCLUDE_FILE" \
-    backup "{{ path | join('" "') }}"
+    backup {{ paths | map('quote') | join(' ') }}; then
+    echo "{{ service }} backup FAILED or incomplete"
+    FAILURE=1
+fi
 
-echo "{{ service }} backup complete: $(/usr/local/bin/restic -p "$RESTIC_PASSWD" -r "$BACKUP_REPO" stats --host "$HOST_TAG" --tag "{{ service }}")"
+echo "{{ service }} backup done: $(/usr/local/bin/restic -p "$RESTIC_PASSWD" -r "$BACKUP_REPO" stats --host "$HOST_TAG" --tag "{{ service }}")"
 {% endfor %}
 
-# Forget with all relevant tags (host + service tags)
+# Forget with all relevant tags (host + service tags). It needs the repository
+# to itself, so wait for a short-lived lock (another host's backup, a mirror
+# copy). After one failure the rest don't wait, or a stuck lock would cost
+# this wait once per service.
+FORGET_LOCK_WAIT=10m
 {% for service in restic_backup_source_paths.keys() %}
-/usr/local/bin/restic -p "$RESTIC_PASSWD" -r "$BACKUP_REPO" \
+if ! /usr/local/bin/restic -p "$RESTIC_PASSWD" -r "$BACKUP_REPO" \
+    --retry-lock "$FORGET_LOCK_WAIT" \
     forget \
     --host "$HOST_TAG" \
     --tag "{{ service }}" \
     --group-by host,tags \
     $KEEP_OPTIONS \
-    --cleanup-cache || true
+    --cleanup-cache; then
+    echo "{{ service }} forget FAILED"
+    FAILURE=1
+    FORGET_LOCK_WAIT=0s
+fi
 {% endfor %}
 
-# ping the health check URL if everything went well
-if [ $? -eq 0 ]; then
-    curl -fsS --retry 3 "$HEALTHCHECK_URL" >/dev/null 2>&1 || true
-else
-    FAILURE=1
-fi
-
-echo "=== Backup finished: $(date) ==="
+# finish() (the EXIT trap) pings Healthchecks.io.
 exit $FAILURE

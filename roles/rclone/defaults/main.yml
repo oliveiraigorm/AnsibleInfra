@@ -1,0 +1,4 @@
+---
+# The content of rclone.conf, with the remotes (keep it in the vault). Empty:
+# only rclone itself is installed; run `rclone config` on the host.
+rclone_conf: ""

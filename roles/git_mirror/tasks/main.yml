@@ -1,0 +1,38 @@
+---
+# The script needs gh logged in as the owner (to list the private repos) and
+# an SSH key GitHub accepts without an agent (to clone them, from cron).
+- name: Check that gh is logged in to GitHub
+  ansible.builtin.command: gh auth status --hostname github.com
+  register: git_mirror_gh_auth
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Stop if gh is not logged in
+  ansible.builtin.fail:
+    msg: >-
+      gh is not logged in to github.com for {{ ansible_facts['user_id'] }}, so the git
+      mirror can't list the private repos. Run `gh auth login` on
+      {{ inventory_hostname }} first.
+  when: git_mirror_gh_auth.rc != 0
+
+- name: Create git mirror directory
+  ansible.builtin.file:
+    path: "{{ git_mirror_dir }}"
+    state: directory
+    owner: "{{ username }}"
+    mode: '0700'
+
+- name: Make sure bin directory exists
+  ansible.builtin.file:
+    path: "{{ git_mirror_script | dirname }}"
+    state: directory
+    owner: "{{ username }}"
+    mode: '0755'
+
+- name: Deploy git mirror script to bin
+  ansible.builtin.template:
+    src: git-mirror-backup.sh.j2
+    dest: "{{ git_mirror_script }}"
+    owner: "{{ username }}"
+    mode: '0755'

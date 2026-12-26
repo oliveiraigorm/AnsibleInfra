@@ -1,2 +1,5 @@
 ---
-container_name: plex
+plex_container_name: plex
+
+# See templates/plex-tailscale-snat.service.j2
+plex_tailscale_snat_rule: "-s 100.64.0.0/10 -o docker0 -p tcp --dport 32400 -j MASQUERADE"

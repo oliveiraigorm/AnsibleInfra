@@ -1,9 +1,11 @@
 ---
 - name: Make sure the Plex container is created and running
-  docker_container:
-    name: "{{ container_name }}"
+  community.docker.docker_container:
+    name: "{{ plex_container_name }}"
     image: "lscr.io/linuxserver/plex"
-    pull: yes
+    # Don't bump Plex on every playbook run; pull explicitly to update.
+    pull: false
+    hostname: "{{ inventory_hostname }}"
     devices:
       - "/dev/dri:/dev/dri"
     state: 'started'
@@ -13,21 +15,49 @@
       "TZ": "{{ timezone }}"
       "VERSION": "latest"
     volumes:
-      - "{{ docker_dir }}/{{ container_name }}:/config"
-      - "/home/igor/mnt/sk-1000:/sk-1000"
-      - "/home/igor/mnt/wd-1000:/wd-1000"
-      - "/home/igor/mnt/es-500:/es-500"
-      # - onedrive-ipt:/onedrive-ipt:ro
+      - "{{ docker_dir }}/{{ plex_container_name }}:/config"
+      # Read-write, so that Plex can delete media. Keep
+      # the paths on the right: Plex's libraries store them.
+      - "/home/{{ username }}/mnt/disk1/Movies:/disk1/Movies"
+      - "/home/{{ username }}/mnt/disk1/Series:/disk1/Series"
+      - "/home/{{ username }}/mnt/disk2/Movies:/disk2/Movies"
+      - "/home/{{ username }}/mnt/disk2/Series:/disk2/Series"
+      # The whole drive, in case it is not mounted. Its empty mount
+      # folder is immutable (roles/mounts), so Docker could not create the
+      # missing Movies and Series in it, and Plex would not start.
+      - "/home/{{ username }}/mnt/disk3:/disk3"
     restart_policy: unless-stopped
-    network_mode: host
+    # Keep Plex on the IPv4-only default bridge, not host networking. In host
+    # mode Plex can reach plex.tv over the host's IPv6, so plex.tv records an
+    # IPv6 public address that never matches clients' IPv4 one, and every
+    # Tailscale stream is treated as remote.
+    # Preferences.xml (not managed here) goes with this:
+    #   LanNetworksBandwidth="<lan_network>,100.64.0.0/10,172.17.0.0/16"
+    #   customConnections="http://<lan_host>:32400"
+    #   EnableIPv6="0"
+    # 100.64.0.0/10 in LanNetworksBandwidth isn't enough for Tailscale clients
+    # to count as local; plex-tailscale-snat (below) handles that.
+    network_mode: bridge
+    published_ports:
+      - "32400:32400/tcp"
+    # The container's network namespace doesn't inherit the host's BBR
+    # (roles/system), and Plex is the TCP sender for streams, so set it here.
+    sysctls:
+      net.ipv4.tcp_congestion_control: bbr
+      net.ipv4.tcp_wmem: "4096 16384 16777216"
 
-- name: Make sure the Plex Auto Languages container is created and running
-  docker_container:
-    name: plexautolanguages
+- name: Install the Tailscale-to-Plex SNAT unit
+  become: true
+  ansible.builtin.template:
+    src: plex-tailscale-snat.service.j2
+    dest: /etc/systemd/system/plex-tailscale-snat.service
+    mode: "0644"
+  notify: Restart plex-tailscale-snat
+
+- name: Make sure Tailscale clients reach Plex as local
+  become: true
+  ansible.builtin.systemd:
+    name: plex-tailscale-snat
+    enabled: true
     state: started
-    image: journeyover/plex-auto-languages:main
-    env:
-      "PLEX_URL" : "http://{{ ansible_host }}:32400"
-      "PLEX_TOKEN" : "{{ plex_token }}"
-      "TZ" : "{{ timezone }}"
-    network_mode: host
+    daemon_reload: true

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Managed by Ansible (cron role) — do not edit by hand.
+# Apply the APM / standby settings to every spinning disk attached right now.
+#
+# Disks are enumerated at RUN time rather than baked into the crontab at deploy
+# time. USB enclosures can re-enumerate on their own, so a /dev/sdX path written
+# into cron goes stale the next time that disk drops and comes back: the entry
+# then pokes a device that no longer exists, and the disk's new letter gets no
+# settings at all until the playbook is re-run. Looking the disks up on every
+# run means the settings follow the disk instead of the letter.
+set -uo pipefail
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+APM='{{ cron_disk_apm_level }}'
+STANDBY='{{ cron_disk_standby_value }}'
+
+# Whatever disk carries / is left alone — it is the system SSD here, and the
+# rotational check below would skip it anyway; this just makes it explicit.
+root_disk=""
+root_src="$(findmnt -no SOURCE / 2>/dev/null)"
+[ -n "$root_src" ] && root_disk="$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -1)"
+
+for dev in /sys/block/sd*; do
+  [ -e "$dev" ] || continue
+  name="$(basename "$dev")"
+  [ -n "$root_disk" ] && [ "$name" = "$root_disk" ] && continue
+
+  # Only spinning disks: APM and spin-down timers are meaningless on flash.
+  [ "$(cat "$dev/queue/rotational" 2>/dev/null)" = "1" ] || continue
+
+  # -B and -S are issued separately so a bridge that swallows one still gets the
+  # other, and so the log says which one actually failed. USB-SATA bridges do
+  # not always pass ATA commands through, and some accept them and ignore them.
+  hdparm -B "$APM" "/dev/$name" >/dev/null 2>&1 \
+    || logger -t disk-power "hdparm -B $APM failed on /dev/$name"
+  hdparm -S "$STANDBY" "/dev/$name" >/dev/null 2>&1 \
+    || logger -t disk-power "hdparm -S $STANDBY failed on /dev/$name"
+done

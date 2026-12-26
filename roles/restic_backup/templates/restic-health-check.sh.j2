@@ -1,17 +1,27 @@
 #!/bin/bash
 # Weekly restic backup health report -> Pushbullet.
 # Runs `restic check` (integrity of ALL backups in the shared repo) and reports
-# the latest snapshot date per tag, flagging any that are stale. Runs
-# independently of the daily backup job.
+# the latest snapshot date per tag, flagging any that are stale. Also verifies
+# every mirror repository and reports free space on the external disks. Runs
+# independently of the daily backup job. Every four weeks it also prunes the
+# primary repo.
 set -uo pipefail
-RESTIC_PASSWD="{{ ansible_user_dir }}/.restic/.restic_passwd"
+RESTIC_PASSWD="{{ ansible_facts['user_dir'] }}/.restic/.restic_passwd"
 BACKUP_REPO="{{ restic_backup_repository }}"
 STALE_DAYS={{ restic_check_stale_days | default(2) }}
+# Deliberately-frozen snapshots (e.g. a pre-migration revert point) that
+# should never trip the staleness check just because nothing backs them up
+# again. Space-padded so a `*" $tag "*` match never partial-matches a prefix.
+IGNORE_TAGS=" {{ restic_check_ignore_tags | default([]) | join(' ') }} "
+# Optional disks: while unmounted they are listed in the report
+# but don't turn it into a WARN. Mounted, they are checked like the others.
+OPTIONAL_DISKS=" {{ restic_check_optional_disks | default([]) | join(' ') }} "
+DISK_WARN_PCT={{ restic_disk_warn_percent | default(90) }}
 RESTIC=(/usr/local/bin/restic -p "$RESTIC_PASSWD" -r "$BACKUP_REPO")
 
 LOGFILE="/tmp/restic-health-check.log"
 exec >> "$LOGFILE" 2>&1
-echo "=== Health report started: $(date) on {{ ansible_hostname }} ==="
+echo "=== Health report started: $(date) on {{ ansible_facts['hostname'] }} ==="
 
 # Clear any stale lock left by an interrupted run.
 "${RESTIC[@]}" unlock || true
@@ -24,6 +34,28 @@ else
     INTEGRITY="FAILED"
 fi
 
+# 1b) Every four weeks, free the space of the snapshots the daily job forgot.
+# Only the primary: the mirrors keep every snapshot, so they have nothing to
+# prune. Never on a repo that failed its check. PRUNE_STAMP is the time of the
+# last good prune, so a missed or failed one is tried again the next week.
+# prune locks the repo; the time limit (lock wait included) ends it long before
+# the other hosts' backups. A prune that is stopped doesn't harm the repo.
+PRUNE_STAMP="{{ ansible_facts['user_dir'] }}/.restic/last-prune"
+PRUNE_FAIL=0
+if [ -n "$(find "$PRUNE_STAMP" -mtime -27 2>/dev/null)" ]; then
+    PRUNE="not due (last $(date -r "$PRUNE_STAMP" +%F))"
+elif [ "$INTEGRITY" != "OK" ]; then
+    PRUNE="SKIPPED, integrity check failed"; PRUNE_FAIL=1
+elif ! timeout --kill-after=5m 90m "${RESTIC[@]}" --retry-lock 30m prune; then
+    PRUNE="FAILED"; PRUNE_FAIL=1
+elif ! grep -q "no errors were found" <<<"$("${RESTIC[@]}" check 2>&1)"; then
+    PRUNE="done, but the check after it FAILED"; PRUNE_FAIL=1
+    INTEGRITY="FAILED"
+else
+    PRUNE="OK"
+    touch "$PRUNE_STAMP" || PRUNE_FAIL=1
+fi
+
 # 2) Latest snapshot per tag + freshness.
 SNAP_JSON="$("${RESTIC[@]}" snapshots --json 2>/dev/null || echo '[]')"
 TOTAL=$(jq 'length' <<<"$SNAP_JSON")
@@ -34,19 +66,129 @@ for tag in $(jq -r '.[].tags[0] // "untagged"' <<<"$SNAP_JSON" | sort -u); do
     d=$(jq -r --arg t "$tag" '[.[] | select((.tags[0] // "untagged")==$t) | .time] | max | .[0:10]' <<<"$SNAP_JSON")
     age=$(( (NOW - $(date -d "$d" +%s)) / 86400 ))
     flag=""
-    if [ "$age" -gt "$STALE_DAYS" ]; then flag="[STALE] "; STALE=$((STALE+1)); fi
+    if [[ "$IGNORE_TAGS" == *" $tag "* ]]; then
+        flag="(ignored) "
+    elif [ "$age" -gt "$STALE_DAYS" ]; then
+        flag="[STALE] "; STALE=$((STALE+1))
+    fi
     LINES="${LINES}${flag}${tag}: ${d} (${age}d)\n"
 done
 
-# 3) Compose and send the report.
-if [ "$INTEGRITY" = "OK" ] && [ "$STALE" -eq 0 ]; then
-    TITLE="OK - Backup report ({{ ansible_hostname }})"
+# 3) Verify the mirror repositories.
+# The primary can be perfectly healthy while a mirror is unopenable, stale or
+# missing, so check each of them too, not only $BACKUP_REPO.
+MIRROR_LINES=""
+MIRROR_FAIL=0
+{% for mirror in restic_mirror_repositories | default([]) %}
+MREPO="{{ mirror }}"
+MNAME="$(basename "$(dirname "$MREPO")")"
+if ! mountpoint -q "$(dirname "$MREPO")"; then
+    MIRROR_LINES="${MIRROR_LINES}[UNMOUNTED] ${MNAME}\n"
+    [[ "$OPTIONAL_DISKS" == *" $MNAME "* ]] || MIRROR_FAIL=$((MIRROR_FAIL+1))
+elif [ ! -e "$MREPO/config" ]; then
+    MIRROR_LINES="${MIRROR_LINES}[MISSING] ${MNAME}\n"
+    MIRROR_FAIL=$((MIRROR_FAIL+1))
 else
-    TITLE="WARN - Backup report ({{ ansible_hostname }})"
+    MOUT="$(timeout {{ restic_mirror_check_timeout | default(3600) }} \
+        /usr/local/bin/restic -p "$RESTIC_PASSWD" -r "$MREPO" check 2>&1)"
+    if grep -q "no errors were found" <<<"$MOUT"; then
+        MJSON="$(/usr/local/bin/restic -p "$RESTIC_PASSWD" -r "$MREPO" snapshots --json 2>/dev/null || echo '[]')"
+        MCOUNT=$(jq 'length' <<<"$MJSON")
+        MDATE=$(jq -r '[.[].time] | max // "" | .[0:10]' <<<"$MJSON")
+        if [ -z "$MDATE" ]; then
+            MIRROR_LINES="${MIRROR_LINES}[EMPTY] ${MNAME}\n"
+            MIRROR_FAIL=$((MIRROR_FAIL+1))
+        else
+            MAGE=$(( (NOW - $(date -d "$MDATE" +%s)) / 86400 ))
+            if [ "$MAGE" -gt "$STALE_DAYS" ]; then
+                MIRROR_LINES="${MIRROR_LINES}[STALE] ${MNAME}: ${MDATE} (${MAGE}d, ${MCOUNT} snaps)\n"
+                MIRROR_FAIL=$((MIRROR_FAIL+1))
+            else
+                MIRROR_LINES="${MIRROR_LINES}${MNAME}: OK ${MDATE} (${MAGE}d, ${MCOUNT} snaps)\n"
+            fi
+        fi
+    else
+        MIRROR_LINES="${MIRROR_LINES}[CHECK FAILED] ${MNAME}\n"
+        MIRROR_FAIL=$((MIRROR_FAIL+1))
+    fi
 fi
-BODY="Integrity: ${INTEGRITY}\nSnapshots: ${TOTAL}\nStale (>${STALE_DAYS}d): ${STALE}\n\n${LINES}"
+{% endfor %}
+
+# 3b) Verify the remote (off-site) mirror repositories the same way, minus
+# the mountpoint check - there's no local filesystem to check for these.
+{% for mirror in restic_remote_mirror_repositories | default([]) %}
+MREPO="{{ mirror }}"
+MNAME="{{ mirror | regex_replace('//[^/@]*@', '//') }}"
+MOUT="$(timeout {{ restic_mirror_check_timeout | default(3600) }} \
+    /usr/local/bin/restic -p "$RESTIC_PASSWD" -r "$MREPO" check 2>&1)"
+if grep -q "no errors were found" <<<"$MOUT"; then
+    MJSON="$(/usr/local/bin/restic -p "$RESTIC_PASSWD" -r "$MREPO" snapshots --json 2>/dev/null || echo '[]')"
+    MCOUNT=$(jq 'length' <<<"$MJSON")
+    MDATE=$(jq -r '[.[].time] | max // "" | .[0:10]' <<<"$MJSON")
+    if [ -z "$MDATE" ]; then
+        MIRROR_LINES="${MIRROR_LINES}[EMPTY] ${MNAME}\n"
+        MIRROR_FAIL=$((MIRROR_FAIL+1))
+    else
+        MAGE=$(( (NOW - $(date -d "$MDATE" +%s)) / 86400 ))
+        if [ "$MAGE" -gt "$STALE_DAYS" ]; then
+            MIRROR_LINES="${MIRROR_LINES}[STALE] ${MNAME}: ${MDATE} (${MAGE}d, ${MCOUNT} snaps)\n"
+            MIRROR_FAIL=$((MIRROR_FAIL+1))
+        else
+            MIRROR_LINES="${MIRROR_LINES}${MNAME}: OK ${MDATE} (${MAGE}d, ${MCOUNT} snaps)\n"
+        fi
+    fi
+else
+    MIRROR_LINES="${MIRROR_LINES}[CHECK FAILED] ${MNAME}\n"
+    MIRROR_FAIL=$((MIRROR_FAIL+1))
+fi
+{% endfor %}
+[ -n "$MIRROR_LINES" ] || MIRROR_LINES="(none configured)\n"
+
+# Render a {{ restic_disk_bar_width | default(10) }}-cell usage bar. Shaded blocks rather than ASCII: the
+# report is read as a Pushbullet notification, whose proportional font renders
+# block glyphs at a uniform width while '#' and '-' come out ragged.
+disk_bar() {
+    local pct=${1:-0} width={{ restic_disk_bar_width | default(10) }} filled i out=""
+    filled=$(( pct * width / 100 ))
+    for ((i = 0; i < width; i++)); do
+        if [ "$i" -lt "$filled" ]; then out+="▓"; else out+="▒"; fi
+    done
+    printf '%s' "$out"
+}
+
+# 4) External disks: mounted, and how much room is left. A mirror target can
+# fill up quietly, so surface the numbers while there is still time to act.
+DISK_LINES=""
+DISK_WARN=0
+{% for mount in restic_monitored_mounts | default([]) %}
+MP="{{ mount }}"
+MPNAME="$(basename "$MP")"
+if ! mountpoint -q "$MP"; then
+    DISK_LINES="${DISK_LINES}$(printf '%-8s %s' "$MPNAME" "[UNMOUNTED]")\n"
+    [[ "$OPTIONAL_DISKS" == *" $MPNAME "* ]] || DISK_WARN=$((DISK_WARN+1))
+else
+    read -r DSIZE DUSED DAVAIL DPCT <<<"$(df -BG --output=size,used,avail,pcent "$MP" | tail -1 | tr -d 'G%')"
+    DFLAG=""
+    if [ "${DPCT:-0}" -ge "$DISK_WARN_PCT" ]; then
+        # Trailing rather than leading, so the flag cannot shift the columns.
+        DFLAG="  [LOW]"
+        DISK_WARN=$((DISK_WARN+1))
+    fi
+    DISK_LINES="${DISK_LINES}$(printf '%-8s [%s] %3s%%  %sG free of %sG' \
+        "$MPNAME" "$(disk_bar "$DPCT")" "$DPCT" "$DAVAIL" "$DSIZE")${DFLAG}\n"
+fi
+{% endfor %}
+[ -n "$DISK_LINES" ] || DISK_LINES="(none configured)\n"
+
+# 5) Compose and send the report.
+if [ "$INTEGRITY" = "OK" ] && [ "$PRUNE_FAIL" -eq 0 ] && [ "$STALE" -eq 0 ] && [ "$MIRROR_FAIL" -eq 0 ] && [ "$DISK_WARN" -eq 0 ]; then
+    TITLE="OK - Backup report ({{ ansible_facts['hostname'] }})"
+else
+    TITLE="WARN - Backup report ({{ ansible_facts['hostname'] }})"
+fi
+BODY="Integrity: ${INTEGRITY}\nPrune: ${PRUNE}\nSnapshots: ${TOTAL}\nStale (>${STALE_DAYS}d): ${STALE}\n\n${LINES}\nMirrors:\n${MIRROR_LINES}\nDisks:\n${DISK_LINES}"
 
 /usr/bin/pushbullet "$BODY" "$TITLE"
 echo -e "$TITLE\n$BODY"
 echo "=== Health report finished: $(date) ==="
-[ "$INTEGRITY" = "OK" ] && exit 0 || exit 1
+[ "$INTEGRITY" = "OK" ] && [ "$PRUNE_FAIL" -eq 0 ] && [ "$MIRROR_FAIL" -eq 0 ] && exit 0 || exit 1

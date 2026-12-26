@@ -1,16 +1,27 @@
 ---
+# Runs the binary rather than `which`: a broken install (e.g. an empty file
+# left by a failed extract) exists on PATH and even exits 0, so only real
+# `restic version` output counts as installed.
 - name: Check if restic is already installed
-  shell: which restic
-  register: restic_check
+  ansible.builtin.command: /usr/local/bin/restic version
+  register: restic_backup_check
   changed_when: false
   failed_when: false
 
 - name: Install restic
-  include_tasks: install.yml
-  when: restic_check.rc != 0
+  ansible.builtin.include_tasks: install.yml
+  when: restic_backup_check.rc != 0 or not restic_backup_check.stdout.startswith('restic ')
 
 - name: Setup restic common configuration
-  include_tasks: setup.yml
+  ansible.builtin.include_tasks: setup.yml
 
 - name: Setup restic cron jobs
-  include_tasks: cron.yml
+  ansible.builtin.include_tasks: cron.yml
+
+- name: Setup the monthly restore test
+  ansible.builtin.include_tasks: restore_test.yml
+  when: restic_backup_restore_test_enabled
+
+- name: Remove the monthly restore test
+  ansible.builtin.include_tasks: restore_test_remove.yml
+  when: not restic_backup_restore_test_enabled

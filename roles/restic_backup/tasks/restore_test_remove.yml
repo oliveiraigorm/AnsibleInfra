@@ -1,0 +1,45 @@
+---
+# For a host where the restore test was on and now is off. On any other host
+# only the first task runs. The script goes last: while it is there, a run of
+# this file that failed halfway is picked up again.
+- name: Check whether the restore test is installed
+  ansible.builtin.stat:
+    path: "{{ ansible_facts['user_dir'] }}/bin/restic-restore-test"
+  register: restic_backup_restore_test_script
+
+- name: Remove the restore test
+  when: restic_backup_restore_test_script.stat.exists
+  block:
+    - name: Remove the restore test cron jobs
+      ansible.builtin.cron:
+        name: "{{ item }}"
+        user: "{{ ansible_user }}"
+        state: absent
+      loop:
+        - "Restic Restore Test"
+        - "Restic Restore Test cleanup at boot"
+        - "Restic Restore Test cleanup"
+
+    # Fails while a test is running or Docker is down: then its data is
+    # still needed, or can't be removed.
+    - name: Remove what an interrupted restore test left
+      ansible.builtin.command: "{{ ansible_facts['user_dir'] }}/bin/restic-restore-test --cleanup"
+      register: restic_backup_restore_test_cleanup
+      changed_when: "'removed leftovers' in restic_backup_restore_test_cleanup.stdout"
+
+    - name: Remove the restore test log and its logrotate config
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/logrotate.d/restic-restore-test
+        - /var/log/restic-restore-test.log
+      become: true
+
+    - name: Remove the restore test work directory and script
+      ansible.builtin.file:
+        path: "{{ ansible_facts['user_dir'] }}/{{ item }}"
+        state: absent
+      loop:
+        - .cache/restic-restore-test
+        - bin/restic-restore-test

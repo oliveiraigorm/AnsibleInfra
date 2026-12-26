@@ -2,7 +2,7 @@
 # Homer configuration
 # See https://github.com/b4bz/homer for more information
 
-title: "Thinkpad Dashboard"
+title: "Server Dashboard"
 subtitle: "Infrastructure & Media"
 icon: "fas fa-server"
 
@@ -14,7 +14,7 @@ theme: default
 stylesheet:
   - "assets/custom.css"
 
-# ThinkPad TrackPoint red instead of Homer's default blue.
+# Red instead of Homer's default blue.
 colors:
   light:
     highlight-primary: "#e1261d"
@@ -43,6 +43,10 @@ colors:
     link: "#ff6b61"
     link-hover: "#ffffff"
 
+# Both copies show the same tiles. Subdomain apps get their *.{{ home_domain }}
+# link in config.yml (served on {{ home_domain }}) and an https://{{ lan_host }}:<port>
+# link in config-lan.yml (served on https://{{ lan_host }}); the path-based
+# ones (/sonarr, /vault, ...) are relative and work from either address.
 services:
   - name: "Media"
     icon: "fas fa-play"
@@ -50,7 +54,7 @@ services:
       - name: "Plex"
         icon: "fas fa-play-circle"
         subtitle: "Media Server"
-        url: "https://plex.yourdomain.duckdns.org"
+        url: "{{ homer_links.plex[homer_variant] }}"
       - name: "Tautulli"
         icon: "fas fa-chart-bar"
         subtitle: "Plex Monitoring"
@@ -76,6 +80,27 @@ services:
         subtitle: "Torznab Proxy"
         url: "/jackett"
 
+  - name: "Apps & Files"
+    icon: "fas fa-th"
+    # Hook for custom.css: places this group (middle column on desktop, first on phones).
+    class: "apps-group"
+    items:
+      # On the LAN dashboard, Vaultwarden's own address (its DOMAIN), which
+      # follows a failover; on the {{ home_domain }} one, that name (Caddy serves
+      # /vault there too). Send links and passkeys only work on DOMAIN.
+      - name: "Vaultwarden"
+        icon: "fas fa-key"
+        subtitle: "Password Manager"
+        url: "{{ homer_links.vaultwarden[homer_variant] }}"
+      - name: "Immich"
+        icon: "fas fa-images"
+        subtitle: "Photos"
+        url: "{{ homer_links.immich[homer_variant] }}"
+      - name: "Snapotter"
+        icon: "fas fa-toolbox"
+        subtitle: "File Processing Toolkit"
+        url: "{{ homer_links.snapotter[homer_variant] }}"
+
   - name: "Downloads"
     icon: "fas fa-download"
     items:
@@ -83,22 +108,6 @@ services:
         icon: "fas fa-download"
         subtitle: "BitTorrent Client"
         url: "/transmission"
-      - name: "Calango"
-        icon: "fas fa-clapperboard"
-        subtitle: "Stream Downloader"
-        url: "/calango"
-
-  - name: "Apps & Files"
-    icon: "fas fa-th"
-    items:
-      - name: "Immich"
-        icon: "fas fa-images"
-        subtitle: "Photos"
-        url: "https://photos.yourdomain.duckdns.org"
-      - name: "Bento PDF"
-        icon: "fas fa-file-pdf"
-        subtitle: "PDF Tools"
-        url: "https://pdf.yourdomain.duckdns.org"
 
   - name: "System & Network"
     icon: "fas fa-server"
@@ -106,7 +115,7 @@ services:
       - name: "Netdata"
         icon: "fas fa-heartbeat"
         subtitle: "System Monitoring"
-        url: "https://monitoring.yourdomain.duckdns.org"
+        url: "{{ homer_links.netdata[homer_variant] }}"
       - name: "Scrutiny"
         icon: "fas fa-hdd"
         subtitle: "Disk Health Monitoring"
@@ -114,4 +123,4 @@ services:
       - name: "UniFi"
         icon: "fas fa-network-wired"
         subtitle: "Network Controller"
-        url: "https://unifi.yourdomain.duckdns.org"
+        url: "{{ homer_links.unifi[homer_variant] }}"

@@ -1,0 +1,8 @@
+---
+# Reload, never restart: a restart drops the address, and with nopreempt the
+# other box would keep it. try-reload: a no-op while keepalived is stopped
+# (the standby before its first sync), where the systemd module's
+# `reloaded` would start it.
+- name: Reload keepalived
+  ansible.builtin.command: systemctl try-reload-or-restart keepalived  # noqa: command-instead-of-module
+  changed_when: true

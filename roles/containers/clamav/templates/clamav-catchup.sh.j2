@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Managed by Ansible (clamav role) — do not edit by hand.
+# Daily catch-up: scan everything that appeared under the scan roots since the
+# last successful run, as ONE batch. Complements the inotify watcher, which
+# covers only clamav_watch_dirs and only while a disk is actually mounted.
+set -uo pipefail
+
+SCAN="{{ clamav_bin_dir }}/clamav-scan"
+LOGFILE="{{ clamav_log_dir }}/scan.log"
+STATE_DIR="{{ clamav_catchup_state_dir }}"
+IGNORE_RE='{{ clamav_ignore_regex }}'
+GRACE_MIN='{{ clamav_catchup_grace_minutes }}'
+
+ROOTS=( {% for r in clamav_catchup_roots %}"{{ r }}" {% endfor %})
+{% if clamav_catchup_skip_watched %}
+# Already scanned on arrival by the watcher — no point paying to read them again.
+PRUNE=( {% for d in clamav_watch_dirs %}"{{ d }}" {% endfor %})
+{% else %}
+PRUNE=()
+{% endif %}
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') catchup: $*" >> "$LOGFILE"; }
+
+mkdir -p "$STATE_DIR"
+
+# One run at a time: a slow pass over a slow disk must not overlap the next.
+exec 9>"$STATE_DIR/.lock" || exit 1
+flock -n 9 || { log "skipped: a previous run is still going"; exit 0; }
+
+# Everything is measured against this one instant. Files younger than the grace
+# window are left for next time — a download still being written would otherwise
+# be scanned half-finished. The stamp is rewound to the same instant, so those
+# files are not skipped, just deferred: no gap, at worst a small overlap.
+CUTOFF=$(( $(date +%s) - GRACE_MIN * 60 ))
+
+LIST="$(mktemp)"
+trap 'rm -f "$LIST"' EXIT
+ADVANCE=()
+
+for root in "${ROOTS[@]}"; do
+  slug="$(printf '%s' "$root" | sed 's#^/##; s#/#_#g')"
+  stamp="$STATE_DIR/${slug}.stamp"
+
+  # A dead NTFS mount still satisfies `mountpoint`: if a USB drive disconnects, the mountpoint stays behind pointing at a device that no longer exists,
+  # and reads fail with EIO. Only an actual read tells the two apart. On failure
+  # the stamp is deliberately left alone, so nothing is missed — whatever landed
+  # while the disk was away is picked up by the first run that can read it.
+  if ! ls -A "$root" >/dev/null 2>&1; then
+    log "unreadable, skipped (stamp untouched): $root"
+    continue
+  fi
+
+  if [ ! -e "$stamp" ]; then
+    # First run for this root: set a baseline rather than scanning the whole
+    # disk — an unannounced multi-hour full scan is not what a deploy should do.
+    # Use `clamav-scan full` for that.
+    touch -d "@$CUTOFF" "$stamp"
+    log "baseline set, nothing scanned: $root"
+    continue
+  fi
+
+  # Build the prune expression for the watched dirs that live under this root.
+  expr=()
+  first=1
+  for p in "${PRUNE[@]+"${PRUNE[@]}"}"; do
+    [[ "$p" == "$root" || "$p" == "$root"/* ]] || continue
+    if [ "$first" -eq 1 ]; then expr+=( '(' -path "$p" ); first=0
+    else expr+=( -o -path "$p" ); fi
+  done
+  [ "$first" -eq 0 ] && expr+=( ')' -prune -o )
+
+  before="$(wc -l < "$LIST")"
+  # -xdev keeps a root from wandering into another mount nested under it.
+  find "$root" -xdev {% raw %}"${expr[@]+"${expr[@]}"}"{% endraw %} \
+    -type f -newer "$stamp" ! -newermt "@$CUTOFF" -print 2>/dev/null \
+    | grep -Ev "$IGNORE_RE" >> "$LIST"
+  after="$(wc -l < "$LIST")"
+
+  log "$((after - before)) new file(s) under $root"
+  ADVANCE+=( "$stamp" )
+done
+
+advance_stamps() {
+  for s in "${ADVANCE[@]+"${ADVANCE[@]}"}"; do touch -d "@$CUTOFF" "$s"; done
+}
+
+# `grep -c` prints 0 *and* exits 1 on no match, so a `|| echo 0` fallback would
+# append a second 0 and poison every arithmetic test below. wc -l just counts.
+COUNT="$(wc -l < "$LIST")"
+if [ "$COUNT" -eq 0 ]; then
+  log "nothing new to scan"
+  advance_stamps
+  exit 0
+fi
+
+log "scanning $COUNT new file(s) in one batch"
+"$SCAN" --from-list "$LIST"
+RC=$?
+
+# rc 0 (clean) and rc 1 (infection found) both mean the scan actually ran, so
+# the stamps move on — including past an infection, which is why a hit is
+# reported once instead of re-alerting every night. Anything else is a genuine
+# failure: leave the stamps put and let the next run cover the same ground.
+if [ "$RC" -le 1 ]; then
+  advance_stamps
+else
+  log "scan failed (rc=$RC) — stamps left in place, next run retries this range"
+fi
+
+exit "$RC"

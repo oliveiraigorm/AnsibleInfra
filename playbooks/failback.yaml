@@ -1,0 +1,61 @@
+---
+# Move the floating address back to the primary after a failover, without
+# losing what changed on the standby meanwhile. Run it once the primary is
+# healthy again:
+#
+#   ansible-playbook playbooks/failback.yaml
+#
+# (failover_primary and failover_standby in group_vars/failover; override with
+# -e primary=... if it ever changes.)
+#
+# One service at a time: stop it on the standby, export it, pull it to the
+# primary, import and start it there. The vault is down only for seconds. Then
+# the standby's keepalived restarts and the primary takes the address.
+- name: Move each service back to the primary
+  hosts: "{{ primary | default('server') }}"
+  become: true
+  tasks:
+    - name: Check that the standby holds the address
+      ansible.builtin.command: /usr/local/bin/failover active
+      delegate_to: "{{ failover_standby }}"
+      register: active
+      changed_when: false
+      failed_when: false
+
+    - name: Stop if there is nothing to fail back
+      ansible.builtin.fail:
+        msg: "The standby does not hold {{ failover_vip }}; nothing to fail back."
+      when: active.rc != 0
+
+    # failover_services lists the most important service first (the standby
+    # starts it first on a takeover); move it back last.
+    - name: Move the service back
+      ansible.builtin.include_tasks: tasks/failback_service.yml
+      loop: "{{ failover_services | reverse | list }}"
+      loop_control:
+        loop_var: service
+        label: "{{ service.name }}"
+
+    - name: Wait until every service answers here (the primary's health check)
+      ansible.builtin.command: /usr/local/bin/failover-check
+      register: healthy
+      until: healthy.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+
+    # The standby gives up the address and the healthy primary takes it. The
+    # standby's services are already stopped.
+    - name: Restart keepalived on the standby
+      ansible.builtin.service:
+        name: keepalived
+        state: restarted
+      delegate_to: "{{ failover_standby }}"
+
+    - name: Wait until the primary holds the address
+      ansible.builtin.command: /usr/local/bin/failover active
+      register: active
+      until: active.rc == 0
+      retries: 15
+      delay: 1
+      changed_when: false

@@ -1,0 +1,7 @@
+---
+- name: Restart plex-tailscale-snat
+  become: true
+  ansible.builtin.systemd:
+    name: plex-tailscale-snat
+    state: restarted
+    daemon_reload: true

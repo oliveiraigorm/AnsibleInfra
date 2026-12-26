@@ -1,0 +1,11 @@
+---
+sablier_container_name: sablier
+# Sablier starts a container when a request for it reaches Caddy, and stops it
+# again after `sablier_session_duration` without requests. Caddy (host
+# network) reaches it on loopback. Containers opt in with the labels
+# sablier.enable=true and sablier.group=<name>; their roles set those, and
+# create the container without starting it, when `sablier_enabled` is on.
+# Used by Immich (all four containers).
+sablier_image: sablierapp/sablier:1.21.1
+sablier_port: 10000
+sablier_session_duration: 30m

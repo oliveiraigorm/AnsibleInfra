@@ -1,2 +1,18 @@
-template: apps_group_file_descriptors_utilization
-    warn: $this > 98
+# Warn when a process of an app group is close to its open files limit. This
+# file replaces Netdata's own health.d/file_descriptors.conf, so the alert needs
+# every line, not only the changed threshold (Netdata warns above 95%).
+# It also drops Netdata's system-wide alert, which can never fire: a 64-bit
+# kernel has no practical limit (/proc/sys/fs/file-nr).
+ template: apps_group_file_descriptors_utilization
+       on: app.fds_open_limit
+    class: Utilization
+     type: System
+component: Processes
+   lookup: max -10s unaligned
+    units: %
+    every: 10s
+     warn: $this > 98
+    delay: down 15m multiplier 1.5 max 1h
+  summary: App group ${label:app_group} file descriptors utilization
+     info: Open files percentage against the processes limits, among all PIDs in application group
+       to: sysadmin

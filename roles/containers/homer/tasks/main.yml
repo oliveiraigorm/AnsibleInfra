@@ -1,69 +1,77 @@
 ---
 - name: Create Homer directory
   ansible.builtin.file:
-    path: "{{ docker_dir }}/{{ container_name }}"
+    path: "{{ docker_dir }}/{{ homer_container_name }}"
     state: directory
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0755
+    mode: "0755"
 
 - name: Create Homer assets directory
   ansible.builtin.file:
-    path: "{{ docker_dir }}/{{ container_name }}/assets"
+    path: "{{ docker_dir }}/{{ homer_container_name }}/assets"
     state: directory
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0755
+    mode: "0755"
 
-- name: Deploy Homer config.yml
+- name: Deploy Homer config.yml (home_domain links) and config-lan.yml (LAN links)
   ansible.builtin.template:
     src: config.yml.j2
-    dest: "{{ docker_dir }}/{{ container_name }}/assets/config.yml"
+    dest: "{{ docker_dir }}/{{ homer_container_name }}/assets/{{ item.file }}"
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0644
+    mode: "0644"
+  vars:
+    homer_variant: "{{ item.variant }}"
+  loop:
+    - { file: config.yml, variant: public }
+    - { file: config-lan.yml, variant: lan }
+  loop_control:
+    label: "{{ item.file }}"
 
 # The /www/assets mount masks the image's default icons, so provide the favicon
 # set (fa-server style) that the page <head> links to.
 - name: Deploy Homer custom.css
   ansible.builtin.copy:
     src: custom.css
-    dest: "{{ docker_dir }}/{{ container_name }}/assets/custom.css"
+    dest: "{{ docker_dir }}/{{ homer_container_name }}/assets/custom.css"
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0644
+    mode: "0644"
 
 - name: Create Homer assets/icons directory
   ansible.builtin.file:
-    path: "{{ docker_dir }}/{{ container_name }}/assets/icons"
+    path: "{{ docker_dir }}/{{ homer_container_name }}/assets/icons"
     state: directory
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0755
+    mode: "0755"
 
 - name: Deploy Homer favicons
   ansible.builtin.copy:
     src: "icons/{{ item }}"
-    dest: "{{ docker_dir }}/{{ container_name }}/assets/icons/{{ item }}"
+    dest: "{{ docker_dir }}/{{ homer_container_name }}/assets/icons/{{ item }}"
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0644
+    mode: "0644"
   loop:
     - favicon.ico
     - apple-touch-icon.png
     - logo.svg
 
 - name: Create Homer container
-  docker_container:
-    name: "{{ container_name }}"
+  community.docker.docker_container:
+    name: "{{ homer_container_name }}"
     image: b4bz/homer:latest
     state: started
     restart_policy: unless-stopped
-    pull: yes
+    pull: true
     volumes:
-      - "{{ docker_dir }}/{{ container_name }}/assets:/www/assets"
+      - "{{ docker_dir }}/{{ homer_container_name }}/assets:/www/assets"
+    # Loopback only: Caddy serves it on both sites.
     ports:
-      - "{{ homer_port }}:8080"
+      - "127.0.0.1:{{ homer_port }}:8080"
     env:
       UID: "{{ guid }}"
       GID: "{{ guid }}"

@@ -2,21 +2,26 @@
 # Global variables for all hosts
 ## General sys vars
 # ansible_become: true
-username: igor
-ansible_user: igor
+username: your-user
+ansible_user: "{{ username }}"
 docker_dir: /opt/docker/data
 guid: '1000'
-timezone: America/Sao_Paulo
+timezone: Etc/UTC
 ssh_public_key: "{{ vault_ssh_public_key }}"
+# In the templates and scripts this repository deploys.
+ansible_managed: Managed by Ansible, do not edit by hand
+
+## Network
+# The firewall trusts this network, so set it before the first run.
+lan_network: 192.0.2.0/24
+# home_domain is the dashboard, <app>.home_domain the apps. Cloudflare DNS, the
+# records point at lan_host (LAN/VPN only). The token needs Zone > Zone > Read
+# and Zone > DNS > Edit on that zone only.
+home_domain: home.example.com
+cloudflare_dns_api_token: "{{ vault_cloudflare_dns_api_token }}"
 
 ## Pushbullet
 pushbullet_key: "{{ vault_pushbullet_key }}"
-
-## Plex
-plex_token: "{{ vault_plex_token }}"
-
-## DuckDNS
-duckdns_token: "{{ vault_duckdns_token }}"
 
 ## Transmission
 transmission_password: "{{ vault_transmission_password }}"
@@ -24,10 +29,8 @@ transmission_password: "{{ vault_transmission_password }}"
 ## Caddy basic auth
 caddy_admin_password_hash: "{{ vault_caddy_admin_password_hash }}"
 
-## Photoprism
-photoprism_admin_password: "{{ vault_photoprism_admin_password }}"
-photoprism_database_password: "{{ vault_photoprism_database_password }}"
-photoprism_database_root_password: "{{ vault_photoprism_database_root_password }}"
+## Vaultwarden: an Argon2 hash, from `vaultwarden hash`
+vaultwarden_admin_token: "{{ vault_vaultwarden_admin_token }}"
 
 ## Restic Backup
 restic_version: '0.18.1'
@@ -39,3 +42,16 @@ restic_backup_exclude_paths:
   - "**/Thumbnails/**"
   - "**/Logs/**"
   - "**/.vscode-server"
+  # Plex downloads or makes these again. Lost with them: custom posters.
+  - "**/Plex Media Server/Metadata/**"
+  - "**/Plex Media Server/Media/**"
+  - "**/Plex Media Server/Codecs/**"
+  - "**/Plex Media Server/Drivers/**"
+
+# The restic REST server on the standby (roles/containers/restic_server) and the
+# credentials the server uses to push its nightly copy there.
+restic_rest_password: "{{ vault_restic_rest_password }}"
+restic_rest_password_hash: "{{ vault_restic_rest_password_hash }}"
+# The REST server's self-signed TLS certificate and key, on the standby. The server
+# reads the certificate from here and trusts it (roles/restic_backup).
+restic_server_tls_dir: /etc/restic-server

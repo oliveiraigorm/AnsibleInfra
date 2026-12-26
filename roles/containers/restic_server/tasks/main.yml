@@ -1,0 +1,85 @@
+---
+- name: Create the restic server data directory
+  ansible.builtin.file:
+    path: "{{ restic_server_data_dir }}"
+    state: directory
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: "0750"
+
+- name: Install the restic server's password file
+  ansible.builtin.copy:
+    content: "{{ restic_server_user }}:{{ restic_rest_password_hash }}\n"
+    dest: "{{ restic_server_data_dir }}/.htpasswd"
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: "0640"
+  no_log: true
+  register: restic_server_htpasswd
+
+# TLS, so the password and the copy aren't sent in clear over the LAN. Go
+# (rest-server and restic both) negotiates the hybrid post-quantum
+# X25519MLKEM768 key exchange by default. Self-signed: the server trusts this
+# one certificate (roles/restic_backup). The signature is classical, which is
+# fine: it only has to hold at connect time, it isn't recorded for later.
+- name: Create the restic server TLS directory
+  ansible.builtin.file:
+    path: "{{ restic_server_tls_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create the restic server TLS key
+  community.crypto.openssl_privatekey:
+    path: "{{ restic_server_tls_dir }}/key.pem"
+    type: ECC
+    curve: secp256r1
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Create the restic server TLS certificate signing request
+  community.crypto.openssl_csr_pipe:
+    privatekey_path: "{{ restic_server_tls_dir }}/key.pem"
+    common_name: "{{ inventory_hostname }}"
+    subject_alt_name: "{{ restic_server_tls_sans }}"
+    basic_constraints:
+      - "CA:FALSE"
+    basic_constraints_critical: true
+  register: restic_server_tls_csr
+  changed_when: false
+
+- name: Create the restic server TLS certificate (self-signed, 10 years)
+  community.crypto.x509_certificate:
+    path: "{{ restic_server_tls_dir }}/cert.pem"
+    csr_content: "{{ restic_server_tls_csr.csr }}"
+    privatekey_path: "{{ restic_server_tls_dir }}/key.pem"
+    provider: selfsigned
+    selfsigned_not_after: "+3650d"
+    owner: root
+    group: root
+    mode: "0644"
+  register: restic_server_tls_cert
+
+# --append-only: the pushing box can add snapshots but never delete or
+# rewrite them, so a compromised server can't wipe this copy too.
+# --max-size: see restic_server_max_size_gb.
+- name: Create the restic server container
+  community.docker.docker_container:
+    name: "{{ restic_server_container_name }}"
+    image: restic/rest-server:latest
+    pull: true
+    state: started
+    restart_policy: unless-stopped
+    ports:
+      - "{{ restic_server_port }}:8000"
+    volumes:
+      - "{{ restic_server_data_dir }}:/data"
+      - "{{ restic_server_tls_dir }}:/tls:ro"
+    env:
+      OPTIONS: >-
+        --append-only
+        --max-size {{ (restic_server_max_size_gb | int) * 1024 * 1024 * 1024 }}
+        --tls --tls-cert /tls/cert.pem --tls-key /tls/key.pem
+    restart: "{{ restic_server_htpasswd is changed or restic_server_tls_cert is changed }}"

@@ -1,7 +1,19 @@
 ---
 - name: Deploy pushbullet script
-  template:
+  ansible.builtin.template:
     src: pushbullet.sh.j2
     dest: "/usr/bin/pushbullet"
-    mode: 0775
+    # It holds the access token, so only root and this user may read it.
+    owner: root
+    group: "{{ username }}"
+    mode: "0750"
+  tags: pushbullet
+
+- name: Check each hour that Pushbullet works
+  ansible.builtin.cron:
+    name: "Pushbullet check"
+    user: "{{ username }}"
+    minute: "23"
+    job: "/usr/bin/pushbullet --check >/dev/null 2>&1"
+  when: pushbullet_healthcheck_url is defined
   tags: pushbullet

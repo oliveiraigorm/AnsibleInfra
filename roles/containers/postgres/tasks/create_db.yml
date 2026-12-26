@@ -1,30 +1,37 @@
 ---
 # Reusable task file to provision a database + owning role inside the shared postgres.
-# Expects vars: pg_user, pg_password, pg_database
-- name: "[{{ pg_database }}] Check if role {{ pg_user }} exists"
+# Expects vars: postgres_db_user, postgres_db_password, postgres_db_name
+# no_log: the commands contain the passwords.
+- name: "Check if the database role exists: {{ postgres_db_user }}"
   ansible.builtin.command: >
     docker exec -e PGPASSWORD={{ postgres_root_password }} {{ postgres_container_name }}
-    psql -U {{ postgres_root_user }} -tAc "SELECT 1 FROM pg_roles WHERE rolname='{{ pg_user }}'"
-  register: pg_role_check
+    psql -U {{ postgres_root_user }} -tAc "SELECT 1 FROM pg_roles WHERE rolname='{{ postgres_db_user }}'"
+  register: postgres_role_check
   changed_when: false
+  no_log: true
 
-- name: "[{{ pg_database }}] Create role {{ pg_user }}"
+- name: "Create the database role: {{ postgres_db_user }}"
   ansible.builtin.command: >
     docker exec -e PGPASSWORD={{ postgres_root_password }} {{ postgres_container_name }}
     psql -U {{ postgres_root_user }} -c
-    "CREATE ROLE {{ pg_user }} WITH LOGIN PASSWORD '{{ pg_password }}'"
-  when: "'1' not in pg_role_check.stdout"
+    "CREATE ROLE {{ postgres_db_user }} WITH LOGIN PASSWORD '{{ postgres_db_password }}'"
+  when: "'1' not in postgres_role_check.stdout"
+  changed_when: true
+  no_log: true
 
-- name: "[{{ pg_database }}] Check if database exists"
+- name: "Check if the database exists: {{ postgres_db_name }}"
   ansible.builtin.command: >
     docker exec -e PGPASSWORD={{ postgres_root_password }} {{ postgres_container_name }}
-    psql -U {{ postgres_root_user }} -tAc "SELECT 1 FROM pg_database WHERE datname='{{ pg_database }}'"
-  register: pg_db_check
+    psql -U {{ postgres_root_user }} -tAc "SELECT 1 FROM pg_database WHERE datname='{{ postgres_db_name }}'"
+  register: postgres_db_check
   changed_when: false
+  no_log: true
 
-- name: "[{{ pg_database }}] Create database owned by {{ pg_user }}"
+- name: "Create the database: {{ postgres_db_name }}"
   ansible.builtin.command: >
     docker exec -e PGPASSWORD={{ postgres_root_password }} {{ postgres_container_name }}
     psql -U {{ postgres_root_user }} -c
-    "CREATE DATABASE {{ pg_database }} OWNER {{ pg_user }}"
-  when: "'1' not in pg_db_check.stdout"
+    "CREATE DATABASE {{ postgres_db_name }} OWNER {{ postgres_db_user }}"
+  when: "'1' not in postgres_db_check.stdout"
+  changed_when: true
+  no_log: true

@@ -1,0 +1,8 @@
+---
+# External drives, mounted on /home/<username>/mnt/<name> by file system label.
+# Empty: the role does nothing. Example in host_vars/server.
+#   name: mount folder; label: the file system's label
+#   fstype: default ntfs-3g
+#   docker_waits: true makes Docker start after this drive is mounted. Leave it
+#   out for an optional drive.
+mounts_drives: []

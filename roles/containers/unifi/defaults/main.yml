@@ -1,4 +1,12 @@
 ---
-container_name: unifi
-
-url: "unifi.{{ host_local }}"
+unifi_container_name: unifi
+# goofball222/unifi: the UniFi Network Application with MongoDB inside the
+# same container. linuxserver/unifi-controller stopped at 8.0.24 (Jan 2024).
+# latest is the newest stable release (betas have their own tags). MongoDB
+# ships inside the image: if a release moves it up a major version and the
+# old data won't open, restore the newest .unf autobackup (kept in restic).
+unifi_image: goofball222/unifi:latest
+unifi_dir: "{{ docker_dir }}/unifi-network"
+# The address devices are told to inform. Left to itself the controller picks
+# one of the host's addresses, which can be the wrong one (Wi-Fi, not cable).
+unifi_inform_ip: "{{ lan_host }}"

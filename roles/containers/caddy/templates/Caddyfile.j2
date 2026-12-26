@@ -1,104 +1,171 @@
-yourdomain.duckdns.org:80, 192.168.1.100:80 {
+# Every site is LAN/VPN only: the firewall lets nothing in from the internet,
+# and {{ home_domain }} and *.{{ home_domain }} resolve to {{ lan_host }}
+# (Cloudflare DNS, set in tasks/main.yml). Let's Encrypt can't reach Caddy, so
+# certificates use the DNS-01 challenge through Cloudflare (the binary is built
+# with caddy-dns/cloudflare, see tasks/build.yml).
+{
+	acme_dns cloudflare {{ cloudflare_dns_api_token }}
+{% if sablier_enabled | default(false) %}
+	# Sablier's handler has no default position; run it just before the
+	# proxy, so basic_auth is checked first and a failed login wakes nothing.
+	order sablier before reverse_proxy
+{% endif %}
+}
+
+# Access log for the proxied sites (not the :80 redirect), kept in the mounted
+# /data dir so it survives container recreation.
+(access_log) {
+	log {
+		output file /data/access.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+	}
+}
+
+# Compression for every proxied site. Several apps (Vaultwarden, Scrutiny,
+# Homer) send everything uncompressed, which is slow over a VPN. Responses the
+# app already compressed pass through untouched, and only text types are
+# compressed, so Plex streams and Immich photos are left alone.
+(compress) {
+	encode zstd gzip
+}
+
+# Homer's config and custom CSS change with every layout tweak. Homer sends
+# no cache headers, so browsers guess a lifetime and keep showing the old
+# layout. no-cache makes them check for a newer copy on every load.
+(homer_no_cache) {
+	header /assets/config*.yml Cache-Control no-cache
+	header /assets/custom.css Cache-Control no-cache
+}
+
+(admin_login) {
+	basic_auth {
+		admin {{ caddy_admin_password_hash }}
+	}
+}
+
+# The apps that live under a path, and the dashboard. Both {{ home_domain }} and
+# https://{{ lan_host }} serve them.
+(path_apps) {
+	import access_log
+	import compress
+	import homer_no_cache
+
+	handle /radarr* {
+		reverse_proxy localhost:7878
+	}
+
+	handle /sonarr* {
+		reverse_proxy localhost:8989
+	}
+
+	handle /prowlarr* {
+		reverse_proxy localhost:9696
+	}
+
+	handle /tautulli* {
+		reverse_proxy localhost:8181
+	}
+
+	handle /jackett* {
+		reverse_proxy localhost:9117
+	}
+
+	handle /transmission* {
+		import admin_login
+		reverse_proxy localhost:9091
+	}
+
+	handle /scrutiny* {
+		import admin_login
+		reverse_proxy localhost:8082
+	}
+
+	# `handle`, not `handle_path`: Vaultwarden expects the /vault prefix
+	# (DOMAIN). Bare /vault would load the web vault with its relative assets
+	# resolving against / (all 404), so add the slash.
+	redir /vault /vault/ 308
+
+	handle /vault* {
+		reverse_proxy localhost:{{ vaultwarden_port | default(8097) }}
+	}
+
+	handle {
+		reverse_proxy localhost:8095
+	}
+}
+
+{{ home_domain }}:80, {{ lan_host }}:80{% if failover_vip is defined %}, {{ failover_vip }}:80{% endif %} {
 	redir https://{host}{uri} permanent
 }
 
-yourdomain.duckdns.org {
-	handle /radarr* {
-		reverse_proxy localhost:7878
-	}
+{{ home_domain }} {
+	import path_apps
+}
 
-	handle /sonarr* {
-		reverse_proxy localhost:8989
-	}
+# No explicit `tls internal`: Caddy already uses its internal CA for IPs, and
+# an explicit policy here clashes with the automatic one of the :94xx LAN sites.
+https://{{ lan_host }} {
+	# Homer: LAN copy of the dashboard, linking the https://<lan_host>:<port> sites below
+	rewrite /assets/config.yml /assets/config-lan.yml
+	import path_apps
+}
 
-	handle /prowlarr* {
-		reverse_proxy localhost:9696
+{% if failover_vip is defined %}
+# Vaultwarden on the floating address (roles/failover). Served here while
+# the server holds the address; the standby's Caddy serves it after a failover. The
+# address has a certificate from this same internal CA; the name (pointed at
+# the floating address, see tasks/main.yml) a Let's Encrypt one on each box.
+https://{{ failover_vip }}, {{ failover_names.vaultwarden }}.{{ home_domain }} {
+	import access_log
+	import compress
+	redir / /vault/ 308
+	redir /vault /vault/ 308
+	# The apps can use the bare name (https://vault.{{ home_domain }}):
+	# Vaultwarden lives under /vault (its DOMAIN), so other paths get the
+	# prefix. The web vault's own links already carry it.
+	@no_vault_prefix not path /vault /vault/*
+	rewrite @no_vault_prefix /vault{uri}
+	handle /vault* {
+		reverse_proxy localhost:{{ vaultwarden_port | default(8097) }}
 	}
-
-	handle /tautulli* {
-		reverse_proxy localhost:8181
-	}
-
-	handle /jackett* {
-		reverse_proxy localhost:9117
-	}
-
-	handle /transmission* {
-		basic_auth {
-			admin {{ caddy_admin_password_hash }}
-		}
-		reverse_proxy localhost:9091
-	}
-
-	handle /scrutiny* {
-		basic_auth {
-			admin {{ caddy_admin_password_hash }}
-		}
-		reverse_proxy localhost:8082
-	}
-
-	handle_path /calango* {
-		basic_auth {
-			admin {{ caddy_admin_password_hash }}
-		}
-		reverse_proxy localhost:8765
-	}
-
 	handle {
-		reverse_proxy localhost:8095
+		respond "Not found" 404
 	}
 }
 
-https://192.168.1.100 {
-	tls internal
+{% endif %}
+photos.{{ home_domain }}, https://{{ lan_host }}:{{ lan_https_ports.immich }} {
+	import access_log
+	import compress
 
-	handle /radarr* {
-		reverse_proxy localhost:7878
+{% if sablier_enabled | default(false) %}
+	# The phone app calls /api and can't show a page, so those requests wait
+	# for Immich to start (blocking); the browser gets a "starting" page.
+	# The live-update websocket skips Sablier: an idle open tab reconnects it
+	# every ~20 min, which would keep renewing the session forever.
+	@immich_api {
+		path /api/*
+		not path /api/socket.io/*
 	}
-
-	handle /sonarr* {
-		reverse_proxy localhost:8989
-	}
-
-	handle /prowlarr* {
-		reverse_proxy localhost:9696
-	}
-
-	handle /tautulli* {
-		reverse_proxy localhost:8181
-	}
-
-	handle /jackett* {
-		reverse_proxy localhost:9117
-	}
-
-	handle /transmission* {
-		basic_auth {
-			admin {{ caddy_admin_password_hash }}
+	@immich_web not path /api/*
+	sablier @immich_api http://127.0.0.1:{{ sablier_port | default(10000) }} {
+		group immich
+		session_duration {{ sablier_session_duration | default('30m') }}
+		blocking {
+			timeout 2m
 		}
-		reverse_proxy localhost:9091
 	}
-
-	handle /scrutiny* {
-		basic_auth {
-			admin {{ caddy_admin_password_hash }}
+	sablier @immich_web http://127.0.0.1:{{ sablier_port | default(10000) }} {
+		group immich
+		session_duration {{ sablier_session_duration | default('30m') }}
+		dynamic {
+			display_name Immich
+			show_details true
 		}
-		reverse_proxy localhost:8082
 	}
-
-	handle_path /calango* {
-		basic_auth {
-			admin {{ caddy_admin_password_hash }}
-		}
-		reverse_proxy localhost:8765
-	}
-
-	handle {
-		reverse_proxy localhost:8095
-	}
-}
-
-photos.yourdomain.duckdns.org {
+{% endif %}
 	reverse_proxy localhost:2283 {
 		transport http {
 			read_timeout 600s
@@ -111,11 +178,17 @@ photos.yourdomain.duckdns.org {
 	}
 }
 
-plex.yourdomain.duckdns.org {
+plex.{{ home_domain }}, https://{{ lan_host }}:{{ lan_https_ports.plex }} {
+	import access_log
+	import compress
+
 	reverse_proxy localhost:32400
 }
 
-unifi.yourdomain.duckdns.org {
+unifi.{{ home_domain }}, https://{{ lan_host }}:{{ lan_https_ports.unifi }} {
+	import access_log
+	import compress
+
 	reverse_proxy https://localhost:8443 {
 		transport http {
 			tls_insecure_skip_verify
@@ -123,19 +196,34 @@ unifi.yourdomain.duckdns.org {
 	}
 }
 
-monitoring.yourdomain.duckdns.org {
+# Netdata has no login of its own: keep it LAN/VPN only.
+netdata.{{ home_domain }}, https://{{ lan_host }}:{{ lan_https_ports.netdata }} {
+	import access_log
+	import compress
+
 	reverse_proxy localhost:19999
 }
 
-pdf.yourdomain.duckdns.org {
-	reverse_proxy localhost:8090 {
+# Snapotter runs with its own login off (AUTH_ENABLED=false): like the rest, it
+# is LAN/VPN only.
+snapotter.{{ home_domain }}, https://{{ lan_host }}:{{ lan_https_ports.snapotter }} {
+	import access_log
+	import compress
+
+	reverse_proxy localhost:8091 {
 		transport http {
 			read_timeout 300s
 		}
 	}
 
 	request_body {
-		max_size 100MB
+		max_size 500MB
 	}
 }
 
+# Any other *.{{ home_domain }} name. This site is what gets the wildcard
+# certificate. Since Caddy 2.10 the app names above use it instead of getting
+# one each, so the public certificate logs don't list the apps.
+*.{{ home_domain }} {
+	respond "Not found" 404
+}

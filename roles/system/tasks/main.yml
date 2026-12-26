@@ -1,28 +1,21 @@
 ---
-- name: Copy the public SSH key
-  authorized_key:
-    user: "{{ username }}"
-    state: present
-    key: "{{ ssh_public_key }}"
+- name: Set the timezone
+  community.general.timezone:
+    name: "{{ timezone }}"
 
 - name: Replace the hostname entry with our own
   ansible.builtin.lineinfile:
     path: /etc/hosts
     insertafter: ^127\.0\.0\.1 *localhost
-    line: "127.0.0.1 thinkpad.local"
+    line: "127.0.0.1 {{ inventory_hostname }}"
     owner: root
     group: root
     mode: '0644'
 
-- name: Disable root login over SSH
-  lineinfile: dest=/etc/ssh/sshd_config regexp="^PermitRootLogin" line="PermitRootLogin no" state=present
-  notify:
-    - restart sshd
-
-- name: Disable password login
-  lineinfile: dest=/etc/ssh/sshd_config regexp="^PasswordAuthentication" line="PasswordAuthentication no" state=present
-  notify:
-  - restart sshd
+- name: Set up SSH access (key only, no root login)
+  ansible.builtin.import_role:
+    name: base
+    tasks_from: ssh
 
 - name: Disable Sleep
   ansible.builtin.blockinfile:
@@ -34,43 +27,113 @@
       HandleLidSwitchExternalPower=ignore
       HandleLidSwitchDocked=ignore
 
+# Without a limit, journald may use up to 10% of the disk (4 GB at most).
+- name: Create the journald drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Limit the size of the system log
+  ansible.builtin.copy:
+    dest: /etc/systemd/journald.conf.d/size.conf
+    content: |
+      # Managed by Ansible (roles/system).
+      [Journal]
+      SystemMaxUse=300M
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart journald
+
+# From Ubuntu 24.04 on, needrestart restarts services by itself after every apt
+# run. A restart of keepalived gives the failover address to the standby, and it
+# does not come back on its own (roles/failover).
+- name: Keep needrestart from restarting keepalived (Ubuntu 24.04+)
+  when: ansible_facts.distribution_major_version | int >= 24
+  block:
+    - name: Create the needrestart drop-in directory
+      ansible.builtin.file:
+        path: /etc/needrestart/conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Leave keepalived out of the automatic restarts
+      ansible.builtin.copy:
+        dest: /etc/needrestart/conf.d/keepalived.conf
+        content: |
+          # Managed by Ansible (roles/system).
+          $nrconf{override_rc}{qr(^keepalived)} = 0;
+        owner: root
+        group: root
+        mode: '0644'
+
 - name: Install Remote Desktop
-  apt:
+  ansible.builtin.apt:
     name: xrdp
     state: present
 
 - name: Enable Remote Desktop
-  ansible.builtin.command: systemctl enable --now xrdp
+  ansible.builtin.systemd_service:
+    name: xrdp
+    enabled: true
+    state: started
 
-- name: Allow Remote Desktop Firewall
-  ansible.builtin.command: ufw allow from any to any port 3389 proto tcp
-
-# - name: Allow Remote Desktop Firewall
-#   community.general.ufw:
-#     rule: allow
-#     port: authufw allow from any to any port 3389 proto tcp
+# RDP is reachable from the LAN and Tailscale only - see roles/firewall.
 
 - name: Install tmux
   ansible.builtin.apt:
     name: tmux
     state: present
 
+# blockinfile, not lineinfile: lineinfile compares single lines, so it never
+# found the block and added another copy on every run.
 - name: Make tmux auto-start on SSH
-  ansible.builtin.lineinfile:
+  ansible.builtin.blockinfile:
     path: "/home/{{ username }}/.bashrc"
     insertafter: EOF
-    line: |
-      # Auto-start tmux session on SSH
+    marker: "# {mark} ANSIBLE MANAGED BLOCK: tmux on SSH"
+    block: |
       if [[ -n "$SSH_CONNECTION" ]]; then
           if [ -z "$TMUX" ]; then
               tmux attach-session -t 0 || tmux new-session
           fi
       fi
 
+# lineinfile, not copy: it keeps settings added to the file by hand.
 - name: Make tmux scrollable
-  ansible.builtin.copy:
-    dest: "{{ ansible_env.HOME }}/.tmux.conf"
-    content: |
-      set -g mouse on
+  ansible.builtin.lineinfile:
+    path: "/home/{{ username }}/.tmux.conf"
+    line: set -g mouse on
+    create: true
     owner: "{{ username }}"
     mode: '0644'
+
+# For remote clients on a VPN: with high latency and some packet loss, cubic
+# backs off hard on every loss and one TCP stream (Plex, for example) crawls.
+# BBR keeps the speed up. Containers have their own network namespace and don't
+# inherit this - see roles/containers/media/plex.
+- name: Load the BBR congestion control module at boot
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/tcp_bbr.conf
+    content: "tcp_bbr\n"
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Use BBR with fq, and allow bigger TCP send buffers for high-latency clients
+  ansible.posix.sysctl:
+    name: "{{ item.name }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/90-tcp-bbr.conf
+    sysctl_set: true
+    state: present
+    reload: true
+  loop:
+    - { name: net.core.default_qdisc, value: fq }
+    - { name: net.ipv4.tcp_congestion_control, value: bbr }
+    - { name: net.ipv4.tcp_wmem, value: "4096 16384 16777216" }

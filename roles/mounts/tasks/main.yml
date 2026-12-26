@@ -1,74 +1,82 @@
 ---
-- name: "Create WD-1000 mount folder"
-  file:
-    path: "/home/igor/mnt/wd-1000"
+- name: "Create the mount folders"
+  ansible.builtin.file:
+    path: "/home/{{ username }}/mnt/{{ item.name }}"
     state: directory
-    owner: "igor"
-    group: "igor"
-    mode: 0777
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: "0777"
+  loop: "{{ mounts_drives }}"
+  loop_control:
+    label: "{{ item.name }}"
 
-- name: "Create SK-1000 mount folder"
-  file:
-    path: "/home/igor/mnt/sk-1000"
+# nofail: a drive that is not plugged in does not stop the boot (systemd
+# gives up after 90 s and goes to emergency mode) or `mount -a` below.
+# device-timeout: how long the boot waits for the drive. systemd does not mount
+# a drive that appears later (`sudo mount -a` does).
+- name: Add the drives to fstab
+  ansible.posix.mount:
+    path: "/home/{{ username }}/mnt/{{ item.name }}"
+    src: "LABEL={{ item.label }}"
+    fstype: "{{ item.fstype | default('ntfs-3g') }}"
+    state: present
+    opts: "rw,user,uid={{ guid }},gid={{ guid }},nofail,x-systemd.device-timeout={{ '30s' if item.docker_waits | default(false) else '10s' }}"
+    boot: true
+  loop: "{{ mounts_drives }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# The folders under the mounts are immutable (chattr +i): when a drive is not
+# plugged in, nothing can write into the empty folder and fill the system
+# disk. A mounted drive hides the flag. A bind mount of / reaches the folders
+# under the drives that are mounted now.
+- name: Make the mount folders immutable when no drive is on them
+  ansible.builtin.shell: |
+    set -euo pipefail
+    tmp=$(mktemp -d)
+    mount --bind / "$tmp"
+    trap 'umount "$tmp"; rmdir "$tmp"' EXIT
+    changed=0
+    for d in {{ mounts_drives | map(attribute='name') | map('quote') | join(' ') }}; do
+      dir="$tmp/home/{{ username }}/mnt/$d"
+      if ! lsattr -d "$dir" | cut -d' ' -f1 | grep -q i; then
+        chattr +i "$dir"
+        changed=1
+      fi
+    done
+    [ "$changed" = 0 ] || echo changed
+  args:
+    executable: /bin/bash
+  register: mounts_immutable
+  changed_when: "'changed' in mounts_immutable.stdout"
+  when: mounts_drives | length > 0
+
+# It does nothing when everything is mounted, so it reports no change.
+- name: Mount the drives in fstab
+  ansible.builtin.command: mount -a  # noqa: command-instead-of-module
+  changed_when: false
+  when: mounts_drives | length > 0
+
+# Used at the next boot. The handler only reloads systemd: Docker keeps running.
+- name: Create the folder for Docker's systemd settings
+  ansible.builtin.file:
+    path: /etc/systemd/system/docker.service.d
     state: directory
-    owner: "igor"
-    group: "igor"
-    mode: 0777
+    owner: root
+    group: root
+    mode: "0755"
 
-- name: "Create ES-500 mount folder"
-  file:
-    path: "/home/igor/mnt/es-500"
-    state: directory
-    owner: "igor"
-    group: "igor"
-    mode: 0777
-
-# - name: "Create OneDriveIPT mount folder"
-#   file:
-#     path: "/home/igor/mnt/onedrive-ipt"
-#     state: directory
-#     mode: 0777
-
-- name: Create WD-1000 mount
-  ansible.posix.mount:
-    path: /home/igor/mnt/wd-1000
-    src: LABEL=WD-1000
-    fstype: ntfs-3g
-    state: present
-    opts: rw,user,uid=1000,gid=1000
-    boot: yes
-
-- name: Create SK-1000 mount
-  ansible.posix.mount:
-    path: /home/igor/mnt/sk-1000
-    src: LABEL=SK-1000
-    fstype: ntfs-3g
-    state: present
-    opts: rw,user,uid=1000,gid=1000
-    boot: yes
-
-- name: Create ES-500 mount
-  ansible.posix.mount:
-    path: /home/igor/mnt/es-500
-    src: LABEL=ES-500
-    fstype: ntfs-3g
-    state: present
-    opts: rw,user,uid=1000,gid=1000
-    boot: yes
-
-- name: Mount Drives
-  ansible.builtin.command: mount -a
+- name: Start Docker after the drives are mounted
+  ansible.builtin.template:
+    src: docker-after-disks.conf.j2
+    dest: /etc/systemd/system/docker.service.d/after-disks.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
 
 - name: Ensure user_allow_other is enabled
   ansible.builtin.lineinfile:
     path: /etc/fuse.conf
     regexp: '^#user_allow_other'
     line: user_allow_other
-
-- name: Get disks
-  shell: ls /dev | grep sd | grep -v [0-9]$ | grep -v a
-  register: disks
-  
-- name: Disk idle
-  ansible.builtin.command: sudo hdparm -B 64 /dev/{{ item }}
-  loop: "{{ disks.stdout_lines }}"  

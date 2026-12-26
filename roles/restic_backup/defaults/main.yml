@@ -1,0 +1,42 @@
+---
+# --- Monthly restore test (tasks/restore_test.yml) ---------------------------
+# Off by default. Turning it off again removes everything it installed
+# (tasks/restore_test_remove.yml).
+restic_backup_restore_test_enabled: false
+# false: install the script without the cron jobs, to run it by hand only.
+restic_backup_restore_test_cron_enabled: true
+
+# The 1st of the month at 00:15: before the first nightly job. With the timeout
+# below it ends by 01:30 at the latest.
+restic_backup_restore_test_day: "1"
+restic_backup_restore_test_hour: "0"
+restic_backup_restore_test_minute: "15"
+restic_backup_restore_test_timeout_minutes: 75
+# Every day (and at boot): remove what a killed test left. After the latest
+# end of the test, so a run killed that night is cleaned the same night.
+restic_backup_restore_test_cleanup_hour: "1"
+restic_backup_restore_test_cleanup_minute: "40"
+
+# The off-site copy: the one that is left if the local disks are lost.
+restic_backup_restore_test_repository: "rclone:cloud:restic_backups"
+# The host the snapshots were made on, whichever host runs the test.
+restic_backup_restore_test_source_host: "{{ ansible_facts['hostname'] }}"
+restic_backup_restore_test_max_age_days: 2
+restic_backup_restore_test_min_free_gb: 5
+
+# Vaultwarden: restore the data, check the database, start the server.
+restic_backup_restore_test_vaultwarden: "{{ 'vaultwarden' in (restic_backup_source_paths | default({})) }}"
+# Postgres databases from restic_backup_pg_dump_dbs to restore as well, with
+# the role that owns them. The row count of each table must be at least
+# min_percent of the one in production:
+#   - name: app_production
+#     owner: app_user
+#     tables: [users, orders]
+restic_backup_restore_test_databases: []
+restic_backup_restore_test_min_percent: 90
+
+# The test runs the exact images of the running production containers. These
+# are only used where such a container doesn't exist.
+restic_backup_restore_test_images:
+  postgres: postgres:16
+  vaultwarden: vaultwarden/server:latest
