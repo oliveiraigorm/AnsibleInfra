@@ -1,9 +1,9 @@
 ---
 - name: Import photos to Immich via CLI
-  hosts: thinkpad
+  hosts: servers
   vars:
     immich_api_key: "{{ vault_immich_api_key }}"
-  
+
   tasks:
     - name: Fail if import_path not provided
       ansible.builtin.fail:
@@ -11,7 +11,7 @@
       when: import_path is not defined
 
     - name: Run Immich CLI to import photos
-      docker_container:
+      community.docker.docker_container:
         name: immich_cli_import
         image: ghcr.io/immich-app/immich-cli:latest
         auto_remove: true

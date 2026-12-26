@@ -1,0 +1,37 @@
+# {{ ansible_managed }}
+# Vaultwarden, for /usr/local/bin/failover. $STAGE is this service's stage dir.
+CONTAINERS="vaultwarden"
+DATA={{ docker_dir }}/vaultwarden/data
+
+healthy() { curl -fsS -m 2 -o /dev/null http://127.0.0.1:{{ vaultwarden_port | default(8097) }}/vault/alive; }
+
+# A consistent db_*.sqlite3 snapshot plus the rest of the data dir (keys,
+# attachments, sends), never the live database.
+export_data() {
+    if running vaultwarden; then
+        docker exec vaultwarden /vaultwarden backup >/dev/null
+    else
+        # Stopped (failback). Recent writes can still sit in db.sqlite3-wal,
+        # so copy through SQLite's backup API, which reads the WAL too.
+        python3 -c 'import sqlite3, sys; s = sqlite3.connect(sys.argv[1]); d = sqlite3.connect(sys.argv[2]); s.backup(d); d.close(); s.close()' \
+            "$DATA/db.sqlite3" "$DATA/db_$(date +%Y%m%d_%H%M%S).sqlite3"
+    fi
+    # Same pruning as the restic job: keep only the newest snapshot.
+    ls -1t "$DATA"/db_*.sqlite3 | tail -n +2 | xargs -r rm -f
+    rsync -a --delete --exclude 'db.sqlite3*' --exclude icon_cache/ --exclude tmp/ "$DATA"/ "$STAGE"/
+}
+
+import_data() {
+    local newest
+    newest=$(ls -1t "$STAGE"/db_*.sqlite3 2>/dev/null | head -1)
+    [ -n "$newest" ] || return 1
+    docker stop vaultwarden >/dev/null 2>&1 || true
+    # Keep the replaced data dir (a few MB), the newest 3.
+    if [ -f "$DATA/db.sqlite3" ]; then
+        cp -a "$DATA" "$DATA.prev-$(date +%Y%m%d-%H%M%S)"
+        ls -1dt "$DATA".prev-* | tail -n +4 | xargs -r rm -rf
+    fi
+    rsync -a --delete --exclude icon_cache/ --exclude tmp/ "$STAGE"/ "$DATA"/
+    mv "$DATA/$(basename "$newest")" "$DATA/db.sqlite3"
+    rm -f "$DATA"/db.sqlite3-wal "$DATA"/db.sqlite3-shm "$DATA"/db_*.sqlite3
+}

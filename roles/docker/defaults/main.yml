@@ -1,0 +1,14 @@
+---
+# Restart Docker in this run. It stops every container for a minute or more,
+# so it is never automatic: -e docker_restart=true (steps in the README).
+docker_restart: false
+
+# Log limit of each container: 3 files of 10 MB. Docker has none by default.
+docker_log_max_size: 10m
+docker_log_max_file: 3
+
+# Install the Docker SDK for Python with apt, not pip: Debian 12+ and Ubuntu
+# 24.04+ don't let pip install into the system Python.
+docker_python_from_apt: >-
+  {{ (ansible_facts.distribution == 'Debian' and ansible_facts.distribution_major_version | int >= 12)
+  or (ansible_facts.distribution == 'Ubuntu' and ansible_facts.distribution_major_version | int >= 24) }}

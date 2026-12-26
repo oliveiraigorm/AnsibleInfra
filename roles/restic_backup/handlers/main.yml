@@ -1,0 +1,5 @@
+---
+- name: Rebuild the system CA store
+  ansible.builtin.command: update-ca-certificates
+  become: true
+  changed_when: true

@@ -1,56 +1,28 @@
 ---
 - name: Create Jackett config directoy
   ansible.builtin.file:
-    path: "{{ docker_dir }}/{{ container_name }}/Jackett"
+    path: "{{ docker_dir }}/{{ jackett_container_name }}/Jackett"
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0755
+    mode: "0755"
     state: directory
 
-- name: Create Jackett Indexers directoy
-  ansible.builtin.file:
-    path: "{{ docker_dir }}/{{ container_name }}/Jackett/Indexers"
-    owner: "{{ username }}"
-    group: "{{ username }}"
-    mode: 0755
-    state: directory
-
-- name: Create Jackett DataProtection directoy
-  ansible.builtin.file:
-    path: "{{ docker_dir }}/{{ container_name }}/Jackett/DataProtection"
-    owner: "{{ username }}"
-    group: "{{ username }}"
-    mode: 0755
-    state: directory
-
+# Only on a new host: Jackett writes its API key, instance ID and admin password
+# into this file, so replacing it would break the apps that use the key.
 - name: Deploy Jackett config
   ansible.builtin.template:
     src: ServerConfig.json.j2
-    dest: "{{ docker_dir }}/{{ container_name }}/Jackett/ServerConfig.json"
+    dest: "{{ docker_dir }}/{{ jackett_container_name }}/Jackett/ServerConfig.json"
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0644
-    force: yes
-
-- name: Copy Indexers
-  template:
-    src: "{{ item }}"
-    dest: "{{ docker_dir }}/{{ container_name }}/Jackett/Indexers/{{ item | basename | regex_replace('\\.j2$', '') }}"
-  with_fileglob:
-    - ../templates/Indexers/*.j2
-
-- name: Copy Keys
-  template:
-    src: "{{ item }}"
-    dest: "{{ docker_dir }}/{{ container_name }}/Jackett/DataProtection/{{ item | basename | regex_replace('\\.j2$', '') }}"
-  with_fileglob:
-    - ../templates/DataProtection/*.j2
+    mode: "0600"
+    force: false
 
 - name: Make sure the Jackett container is created and running
-  docker_container:
-    name: "{{ container_name }}"
+  community.docker.docker_container:
+    name: "{{ jackett_container_name }}"
     image: "ghcr.io/linuxserver/jackett"
-    pull: yes
+    pull: true
     networks:
       - name: docker_default
     state: 'started'
@@ -60,7 +32,7 @@
       "TZ": "{{ timezone }}"
     volumes:
       - "/etc/localtime:/etc/localtime:ro"
-      - "{{ docker_dir }}/{{ container_name }}:/config"
+      - "{{ docker_dir }}/{{ jackett_container_name }}:/config"
     restart_policy: unless-stopped
     ports:
       - "9117:9117"

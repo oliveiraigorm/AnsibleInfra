@@ -1,0 +1,17 @@
+---
+- name: Create the sync SSH key
+  become: false
+  community.crypto.openssh_keypair:
+    path: "{{ failover_sync_key }}"
+    type: ed25519
+    comment: "failover-sync@{{ inventory_hostname }}"
+
+- name: "Push each service to the standby on its schedule"
+  ansible.builtin.cron:
+    name: "failover: push {{ item.name }}"
+    user: "{{ username }}"
+    minute: "*/{{ item.sync_minutes }}"
+    job: "/usr/local/bin/failover push {{ item.name }} 2>&1 | logger -t failover-push"
+  loop: "{{ failover_services }}"
+  loop_control:
+    label: "{{ item.name }}"

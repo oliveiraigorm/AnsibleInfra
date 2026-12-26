@@ -1,0 +1,13 @@
+#!/bin/sh
+# Called by Diun's script notifier once per image update. Diun passes the
+# details as DIUN_ENTRY_* env vars. The image is Alpine with no curl, so this
+# uses busybox wget (HTTPS works through Alpine's ssl_client).
+
+TITLE="Image update on ${DIUN_HOSTNAME}"
+BODY="${DIUN_ENTRY_IMAGE} (${DIUN_ENTRY_STATUS})\n${DIUN_ENTRY_HUBLINK}"
+
+exec wget -q -O /dev/null \
+  --header "Access-Token: {{ diun_pushbullet_token }}" \
+  --header "Content-Type: application/json" \
+  --post-data "{\"type\": \"note\", \"title\": \"${TITLE}\", \"body\": \"${BODY}\"}" \
+  https://api.pushbullet.com/v2/pushes

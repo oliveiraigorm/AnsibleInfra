@@ -1,17 +1,20 @@
 ---
-container_name: netdata
+netdata_container_name: netdata
+
+# Seconds between collections (Netdata's default is 1). See netdata.conf.j2.
+netdata_update_every: 5
 
 # External drives bind-mounted into the container that Netdata should chart
 # for disk-space usage (it skips secondary mounts in "auto" mode otherwise).
 netdata_monitored_mounts:
-  - /mnt/sk-1000
-  - /mnt/wd-1000
-  - /mnt/es-500
+  - /mnt/disk3
+  - /mnt/disk1
+  - /mnt/disk2
 
 # HTTP endpoints Netdata checks for availability. Alerts fire (to the #netdata
-# pushbullet channel) when a service is unreachable or returns an unexpected
-# status — catching both a stopped container and one that's up but broken
-# (e.g. the scrutiny 502). status_accepted lists the codes a healthy service
+# Pushbullet channel) when a service is unreachable or returns an unexpected
+# status — catching both a stopped container and one that's up but broken (a 502).
+# status_accepted lists the codes a healthy service
 # returns (several apps redirect when healthy, hence the non-200 entries).
 netdata_http_checks:
   - name: scrutiny

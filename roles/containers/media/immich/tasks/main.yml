@@ -1,11 +1,11 @@
 ---
 - name: Create Immich directories
   ansible.builtin.file:
-    path: "{{ docker_dir }}/{{ container_name }}/{{ item }}"
+    path: "{{ docker_dir }}/{{ immich_container_name }}/{{ item }}"
     state: directory
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0755
+    mode: "0755"
   loop:
     - postgres
     - model-cache
@@ -13,11 +13,11 @@
 
 - name: Create Immich upload subdirectories
   ansible.builtin.file:
-    path: "/home/igor/mnt/wd-1000/Backup/Fotos_immich/{{ item }}"
+    path: "/home/{{ username }}/mnt/disk1/Backup/immich/{{ item }}"
     state: directory
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0755
+    mode: "0755"
   loop:
     - thumbs
     - upload
@@ -29,10 +29,10 @@
 - name: Create Immich marker files for integrity checks
   ansible.builtin.copy:
     content: ""
-    dest: "/home/igor/mnt/wd-1000/Backup/Fotos_immich/{{ item }}/.immich"
+    dest: "/home/{{ username }}/mnt/disk1/Backup/immich/{{ item }}/.immich"
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0644
+    mode: "0644"
     force: false
   loop:
     - thumbs
@@ -43,26 +43,34 @@
     - encoded-video
 
 - name: Create Immich network
-  docker_network:
+  community.docker.docker_network:
     name: immich_network
     state: present
 
 - name: Create Immich Redis container
-  docker_container:
+  community.docker.docker_container:
     name: immich_redis
     image: docker.io/valkey/valkey:9
-    state: started
+    # With Sablier it is only created here, and the whole immich group starts on
+    # request and stops when idle.
+    state: "{{ sablier_enabled | default(false) | ternary('present', 'started') }}"
+    labels: "{{ sablier_enabled | default(false) | ternary({'sablier.enable': 'true', 'sablier.group': 'immich'}, {}) }}"
     restart_policy: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "redis-cli ping || exit 1"]
+      start_interval: 2s
+      start_period: 1m
     networks:
       - name: immich_network
 
 - name: Create Immich Database container
-  docker_container:
+  community.docker.docker_container:
     name: immich_postgres
     image: ghcr.io/immich-app/postgres:14-vectorchord0.5.3
-    state: started
+    # With Sablier it is only created here, and the whole immich group starts on
+    # request and stops when idle.
+    state: "{{ sablier_enabled | default(false) | ternary('present', 'started') }}"
+    labels: "{{ sablier_enabled | default(false) | ternary({'sablier.enable': 'true', 'sablier.group': 'immich'}, {}) }}"
     restart_policy: unless-stopped
     env:
       POSTGRES_PASSWORD: "{{ immich_db_password }}"
@@ -70,46 +78,68 @@
       POSTGRES_DB: "{{ immich_db_database_name }}"
       POSTGRES_INITDB_ARGS: '--data-checksums'
     volumes:
-      - "{{ docker_dir }}/{{ container_name }}/postgres:/var/lib/postgresql/data"
+      - "{{ docker_dir }}/{{ immich_container_name }}/postgres:/var/lib/postgresql/data"
     shm_size: 128M
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready --dbname='{{ immich_db_database_name }}' --username='{{ immich_db_username }}' || exit 1; Chksum=\"$(psql --dbname='{{ immich_db_database_name }}' --username='{{ immich_db_username }}' --tuples-only --no-align --command='SELECT COALESCE(SUM(checksum_failures), 0) FROM pg_stat_database')\"; echo \"checksum failure count is $Chksum\"; [ \"$Chksum\" = '0' ] || exit 1"]
+      test: ["CMD-SHELL", "pg_isready --dbname='{{ immich_db_database_name }}' --username='{{ immich_db_username }}' || exit 1; Chksum=\"$(psql --dbname='{{ immich_db_database_name }}' --username='{{ immich_db_username }}' --tuples-only --no-align --command='SELECT COALESCE(SUM(checksum_failures), 0) FROM pg_stat_database')\"; echo \"checksum failure count is $Chksum\"; [ \"$Chksum\" = '0' ] || exit 1"]  # noqa: yaml[line-length]
       interval: 5m
       start_period: 5m
     networks:
       - name: immich_network
 
 - name: Create Immich Machine Learning container
-  docker_container:
+  community.docker.docker_container:
     name: immich_machine_learning
     image: ghcr.io/immich-app/immich-machine-learning:{{ immich_version }}
-    state: started
+    # With Sablier it is only created here, and the whole immich group starts on
+    # request and stops when idle.
+    state: "{{ sablier_enabled | default(false) | ternary('present', 'started') }}"
+    labels: "{{ sablier_enabled | default(false) | ternary({'sablier.enable': 'true', 'sablier.group': 'immich'}, {}) }}"
     restart_policy: unless-stopped
     pull: true
     volumes:
-      - "{{ docker_dir }}/{{ container_name }}/model-cache:/cache"
+      - "{{ docker_dir }}/{{ immich_container_name }}/model-cache:/cache"
     env:
       IMMICH_MACHINE_LEARNING_CACHE_DIR: /cache
+    # The image's check, polled fast while starting: Sablier waits for the
+    # whole group to be healthy.
+    healthcheck:
+      test: ["CMD-SHELL", "python3 healthcheck.py"]
+      start_period: 5m
+      start_interval: 2s
     networks:
       - name: immich_network
 
 - name: Copy Immich config file
   ansible.builtin.copy:
     src: immich.json
-    dest: "{{ docker_dir }}/{{ container_name }}/immich.json"
+    dest: "{{ docker_dir }}/{{ immich_container_name }}/immich.json"
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0644
+    mode: "0644"
 
 - name: Create Immich Server container
-  docker_container:
+  community.docker.docker_container:
     name: immich_server
     image: ghcr.io/immich-app/immich-server:{{ immich_version }}
-    state: started
-    restart_policy: unless-stopped
+    # With Sablier it is only created here, and the whole immich group starts on
+    # request and stops when idle.
+    state: "{{ sablier_enabled | default(false) | ternary('present', 'started') }}"
+    labels: "{{ sablier_enabled | default(false) | ternary({'sablier.enable': 'true', 'sablier.group': 'immich'}, {}) }}"
+    # Bounded retries, not unless-stopped: if the library drive is not mounted,
+    # the server exits on its folder check, and an endless restart loop also
+    # escapes Sablier's idle stop.
+    restart_policy: on-failure
+    restart_retries: 5
     pull: true
     ports:
       - "{{ immich_port }}:2283"
+    # The image's check, polled fast while starting: Sablier waits for the
+    # whole group to be healthy.
+    healthcheck:
+      test: ["CMD-SHELL", "immich-healthcheck"]
+      start_period: 5m
+      start_interval: 2s
     networks:
       - name: immich_network
     env:
@@ -121,7 +151,6 @@
       IMMICH_MACHINE_LEARNING_URL: http://immich_machine_learning:3003
       IMMICH_CONFIG_FILE: /config/immich.json
     volumes:
-      - "{{ docker_dir }}/{{ container_name }}/immich.json:/config/immich.json:ro"
-      - "/home/igor/mnt/wd-1000/Backup/Fotos_immich:/usr/src/app/upload:rw"
+      - "{{ docker_dir }}/{{ immich_container_name }}/immich.json:/config/immich.json:ro"
+      - "/home/{{ username }}/mnt/disk1/Backup/immich:/usr/src/app/upload:rw"
       - "/etc/localtime:/etc/localtime:ro"
-      # - "/home/igor/mnt/wd-1000/Backup/Fotos:/mnt/photos:ro"

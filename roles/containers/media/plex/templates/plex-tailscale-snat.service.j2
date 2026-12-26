@@ -1,0 +1,18 @@
+# {{ ansible_managed }}
+# Plex only treats RFC1918/own-subnet clients as local: Tailscale's
+# 100.64.0.0/10 is "WAN" even when listed in LAN Networks, so every Tailscale
+# stream is treated as remote. Masquerade just that traffic onto docker0 so it reaches Plex from 172.17.0.1 (local), while
+# LAN clients keep their real IPs (userland-proxy is off).
+[Unit]
+Description=SNAT Tailscale clients to Plex so they count as local
+After=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'iptables -t nat -C POSTROUTING {{ plex_tailscale_snat_rule }} 2>/dev/null || iptables -t nat -I POSTROUTING {{ plex_tailscale_snat_rule }}'
+ExecStop=/bin/sh -c 'iptables -t nat -D POSTROUTING {{ plex_tailscale_snat_rule }} || true'
+
+[Install]
+WantedBy=docker.service

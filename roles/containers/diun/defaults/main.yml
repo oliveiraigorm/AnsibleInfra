@@ -1,0 +1,19 @@
+---
+diun_container_name: diun
+
+# Weekly, Monday 09:00, with up to 30s of jitter so it doesn't hit the
+# registries on the exact minute. Anything rebuilt during the week is reported
+# then, one push per image.
+diun_watch_schedule: "0 9 * * 1"
+diun_watch_jitter: "30s"
+# One at a time: many at once can hit a registry's rate limit, and Diun does not
+# retry a 429: the image then waits a week.
+diun_watch_workers: 1
+
+# Watch every container on the host without needing a diun.enable label.
+# Opt one out with the label `diun.enable=false`.
+diun_watch_by_default: true
+
+# Diun has no Pushbullet notifier of its own, so updates go out through its
+# `script` notifier, which runs diun-pushbullet.sh inside the container.
+diun_pushbullet_token: "{{ pushbullet_key }}"

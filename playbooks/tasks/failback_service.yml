@@ -1,0 +1,37 @@
+---
+# One service of playbooks/failback.yaml (`service` is its failover_services
+# entry). Runs on the primary.
+- name: "Stop it on the standby: {{ service.name }}"
+  ansible.builtin.command: "/usr/local/bin/failover stop {{ service.name }}"
+  delegate_to: "{{ failover_standby }}"
+  changed_when: true
+
+- name: "Export it on the standby: {{ service.name }}"
+  ansible.builtin.command: "/usr/local/bin/failover export {{ service.name }}"
+  delegate_to: "{{ failover_standby }}"
+  become: true
+  become_user: "{{ username }}"
+  changed_when: true
+
+# A plain rsync: the standby's rrsync key allows only this pull, which the
+# synchronize module's own ssh options would not fit.
+- name: "Pull the export: {{ service.name }}"  # noqa: command-instead-of-module
+  become: false
+  ansible.builtin.command: >-
+    rsync -a --delete
+    -e "ssh -i {{ failover_sync_key | default('/home/' ~ username ~ '/.ssh/failover_sync') }} -o BatchMode=yes"
+    {{ username }}@{{ hostvars[failover_standby].failover_lan_ip }}:{{ service.name }}/
+    {{ failover_stage_dir | default(docker_dir ~ '/failover') }}/{{ service.name }}/
+  changed_when: true
+
+- name: "Import and start it here: {{ service.name }}"
+  ansible.builtin.shell: "/usr/local/bin/failover import {{ service.name }} && /usr/local/bin/failover start {{ service.name }}"
+  changed_when: true
+
+- name: "Wait until it answers here: {{ service.name }}"
+  ansible.builtin.command: "/usr/local/bin/failover healthy {{ service.name }}"
+  register: failover_service_healthy
+  until: failover_service_healthy.rc == 0
+  retries: 60
+  delay: 2
+  changed_when: false

@@ -1,0 +1,153 @@
+---
+# Example values. The drives, folders, ports and times below only show how the
+# settings fit together: replace them with your own.
+ansible_become_password: "{{ vault_ansible_become_password }}"
+
+## Network
+# Caddy also serves each subdomain app on https://<lan_host>:<port> (with its
+# internal CA), and the LAN copy of the Homer dashboard links there.
+lan_host: 192.0.2.10
+lan_https_ports:
+  plex: 8441
+  immich: 8442
+  netdata: 8443
+  unifi: 8444
+  snapotter: 8445
+
+# Failover (roles/failover): this box is the primary.
+failover_interface: eth0
+failover_lan_ip: "{{ lan_host }}"
+failover_priority: 150
+
+## Healthchecks.io: every your-*-healthchecks-id here is the ID of one check.
+healthcheck_url: "https://hc-ping.com/your-restic-healthchecks-id"
+up_healthcheck_id: your-up-healthchecks-id
+# Hourly check that Pushbullet works (roles/pushbullet). Its alert must go by
+# email, not by Pushbullet.
+pushbullet_healthcheck_url: "https://hc-ping.com/your-pushbullet-healthchecks-id"
+
+## Containers
+netdata_claim_token: "{{ vault_netdata_claim_token }}"
+netdata_claim_rooms: "{{ vault_netdata_claim_rooms }}"
+# Only Caddy reaches it (netdata.<home_domain>, port 8443), not the LAN.
+netdata_bind_to: "127.0.0.1 ::1"
+immich_db_password: "{{ vault_immich_db_password }}"
+postgres_root_password: "{{ vault_postgres_root_password }}"
+# Sablier (roles/containers/sablier): Immich starts when you open it
+# and stops after 30 min idle. false removes Sablier; Immich is always on.
+sablier_enabled: true
+
+## External drives (roles/mounts), by file system label. disk1 is the primary
+# one. Without docker_waits, Docker starts even when the drive is not there.
+mounts_drives:
+  - name: disk1
+    label: DISK1
+    docker_waits: true
+  - name: disk2
+    label: DISK2
+    docker_waits: true
+  - name: disk3
+    label: DISK3
+    docker_waits: false
+
+## Restic backup
+restic_backup_repository: "{{ ansible_facts['user_dir'] }}/mnt/disk1/restic_backups"
+# A path that does not exist marks the backup as failed, so list only what this
+# host really has.
+restic_backup_source_paths:
+  sonarr:
+    - "{{ docker_dir }}/sonarr/Backups"
+  radarr:
+    - "{{ docker_dir }}/radarr/Backups"
+  prowlarr:
+    - "{{ docker_dir }}/prowlarr/Backups"
+  plex:
+    - "{{ docker_dir }}/plex/"
+  # The pre-backup step leaves a consistent db_<timestamp>.sqlite3 copy of
+  # the live DB in here; the rest is attachments, sends and the rsa keys.
+  vaultwarden:
+    - "{{ docker_dir }}/vaultwarden/data"
+  # UniFi's .unf backups, on the schedule set in UniFi (Settings > System).
+  unifi:
+    - "{{ docker_dir }}/unifi-network/data/backup"
+  # Tautulli's own database backups (Plex watch history).
+  tautulli:
+    - "{{ docker_dir }}/tautulli/backups"
+  # Bare mirrors of the GitHub repositories, refreshed just before the backup
+  # by roles/git_mirror.
+  github:
+    - "{{ git_mirror_dir }}"
+  # The dumps of restic_backup_pg_dump_dbs. Turn both on together.
+  # postgres:
+  #   - "{{ ansible_facts['user_dir'] }}/backups/db"
+# Databases dumped (via the shared postgres container) before each restic run.
+restic_backup_pg_dump_dbs: []
+
+## Copies of the restic repository, kept current by `restic copy` from the jobs
+# in roles/cron. These are independent repositories with their own IDs: a prune
+# on disk1 cannot reach them.
+# Replica drives, by their name in mounts_drives.
+cron_drive_mirrors:
+  - name: disk2
+    hour: "4"
+    minute: "0"
+    healthcheck_id: your-disk2-healthchecks-id
+  - name: disk3
+    hour: "5"
+    minute: "0"
+    healthcheck_id: your-disk3-healthchecks-id
+# Both folders of disk1 go to the replica drives.
+cron_drive_mirror_folders:
+  - Backup
+  - CloudMirror
+# Off this machine: cloud storage (off-site, through roles/rclone) and the standby's
+# append-only REST server (roles/containers/restic_server), over TLS.
+cron_remote_mirrors:
+  - name: cloud
+    repository: "rclone:cloud:restic_backups"
+    hour: "3"
+    minute: "30"
+    healthcheck_id: your-cloud-healthchecks-id
+  - name: standby
+    repository: "{{ restic_standby_repository }}"
+    hour: "4"
+    minute: "30"
+    healthcheck_id: your-standby-healthchecks-id
+restic_standby_repository: "rest:https://server:{{ restic_rest_password }}@192.0.2.20:8000/server/"
+# roles/restic_backup trusts this host's certificate.
+restic_standby_host: standby
+
+# roles/restic_backup creates the copies and checks them each week.
+restic_mirror_repositories: >-
+  {{ cron_drive_mirrors | map(attribute='name')
+     | map('regex_replace', '^(.*)$', ansible_facts['user_dir'] ~ '/mnt/\1/restic_backups') | list }}
+restic_remote_mirror_repositories: "{{ cron_remote_mirrors | map(attribute='repository') | list }}"
+
+## Weekly report (roles/restic_backup)
+restic_health_check_enabled: true
+# After the copies: both need a lock on the same repository.
+restic_check_hour: "6"
+# Drives from mounts_drives that may be missing: shown in the report, but not a
+# reason for a WARN.
+restic_check_optional_disks: []
+# Disks whose mount state and free space appear in the report.
+restic_monitored_mounts:
+  - "{{ ansible_facts['user_dir'] }}/mnt/disk1"
+  - "{{ ansible_facts['user_dir'] }}/mnt/disk2"
+  - "{{ ansible_facts['user_dir'] }}/mnt/disk3"
+
+## Monthly restore test from the cloud copy (roles/restic_backup)
+restic_backup_restore_test_enabled: true
+
+## rclone / cloud storage
+# The rclone config with the `cloud` remote, as `rclone config` writes it.
+rclone_conf: "{{ vault_rclone_conf }}"
+# One-way pull (cloud -> local) of these folders into disk1.
+cloud_mirror_base_dir: "/home/{{ username }}/mnt/disk1/CloudMirror"
+# Files deleted or changed in the cloud land here (dated per run) instead of just
+# vanishing when `rclone sync` finds them gone.
+cloud_trash_dir: "/home/{{ username }}/mnt/disk1/.cloud-trash"
+cloud_mirror_folders:
+  - name: Documents
+    remote_path: Documents
+cloud_mirror_healthcheck_id: your-cloud-mirror-healthchecks-id

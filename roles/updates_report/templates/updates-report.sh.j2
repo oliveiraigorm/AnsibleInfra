@@ -1,0 +1,41 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Weekly note -> Pushbullet: updates waiting, reboot needed, end of support.
+# Read-only: no `apt update`, no install, no reboot.
+set -uo pipefail
+export LC_ALL=C
+
+SUPPORT_END="{{ updates_report_support_ends[ansible_facts['distribution_release']] }}"
+WARNINGS=""
+warn() { WARNINGS+="[WARN] $1"$'\n'; }
+
+LIST=$(apt list --upgradable 2>/dev/null) || warn "Could not check the waiting updates"
+TOTAL=$(grep -c 'upgradable from' <<<"$LIST")
+SECURITY=$(grep 'upgradable from' <<<"$LIST" | grep -c -- '-security')
+[ "$SECURITY" -eq 0 ] || warn "Security updates waiting: $SECURITY"
+
+# The archive's own date on the list, not the date of our last `apt update`.
+[ -n "$(find /var/lib/apt/lists -name '*-security_*Release' -mtime -{{ updates_report_stale_days }} 2>/dev/null)" ] ||
+    warn "The security package list is old: apt update may be broken"
+
+# Ubuntu says so in reboot-required. Debian doesn't, so also look for a kernel
+# that was installed after the boot.
+BOOT=$(uptime -s)
+REBOOT=no
+if [ -e /var/run/reboot-required ] || [ -n "$(find /boot -name 'vmlinuz-*' -newerct "$BOOT" 2>/dev/null)" ]; then
+    REBOOT=yes
+    warn "Reboot needed"
+fi
+
+DAYS_LEFT=$((($(date -d "$SUPPORT_END" +%s) - $(date +%s)) / 86400))
+[ "$DAYS_LEFT" -gt {{ updates_report_support_warn_days }} ] || warn "Support ends in $DAYS_LEFT days"
+
+TITLE="OK - Updates ({{ ansible_facts['hostname'] }})"
+[ -z "$WARNINGS" ] || TITLE="WARN - Updates ({{ ansible_facts['hostname'] }})"
+BODY="${WARNINGS}Waiting: $TOTAL ($SECURITY security)
+Reboot needed: $REBOOT (last boot: $BOOT)
+Support until $SUPPORT_END"
+
+echo "$TITLE"
+echo "$BODY"
+/usr/bin/pushbullet "$BODY" "$TITLE"

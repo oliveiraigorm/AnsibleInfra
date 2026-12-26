@@ -1,0 +1,41 @@
+---
+- name: Create Diun data directory
+  ansible.builtin.file:
+    path: "{{ docker_dir }}/{{ diun_container_name }}/data"
+    state: directory
+    mode: "0755"
+
+- name: Copy the Pushbullet notifier script
+  ansible.builtin.template:
+    src: diun-pushbullet.sh.j2
+    dest: "{{ docker_dir }}/{{ diun_container_name }}/diun-pushbullet.sh"
+    mode: "0700"
+
+- name: "Make sure the container is created and running: {{ diun_container_name }}"
+  community.docker.docker_container:
+    name: "{{ diun_container_name }}"
+    image: crazymax/diun:latest
+    pull: true
+    state: started
+    restart_policy: unless-stopped
+    recreate: true
+    command: serve
+    # Diun puts its own hostname in notifications; without this it's the
+    # container ID.
+    hostname: "{{ inventory_hostname_short }}"
+    env:
+      TZ: "{{ timezone }}"
+      LOG_LEVEL: info
+      LOG_JSON: "false"
+      DIUN_WATCH_WORKERS: "{{ diun_watch_workers | string }}"
+      DIUN_WATCH_SCHEDULE: "{{ diun_watch_schedule }}"
+      DIUN_WATCH_JITTER: "{{ diun_watch_jitter }}"
+      # Only check on the schedule, not every time the container (re)starts.
+      DIUN_WATCH_RUNONSTARTUP: "false"
+      DIUN_PROVIDERS_DOCKER: "true"
+      DIUN_PROVIDERS_DOCKER_WATCHBYDEFAULT: "{{ diun_watch_by_default | string | lower }}"
+      DIUN_NOTIF_SCRIPT_CMD: /diun-pushbullet.sh
+    volumes:
+      - "{{ docker_dir }}/{{ diun_container_name }}/data:/data"
+      - "{{ docker_dir }}/{{ diun_container_name }}/diun-pushbullet.sh:/diun-pushbullet.sh:ro"
+      - /var/run/docker.sock:/var/run/docker.sock:ro

@@ -1,2 +1,2 @@
 ---
-container_name: radarr
+radarr_container_name: radarr

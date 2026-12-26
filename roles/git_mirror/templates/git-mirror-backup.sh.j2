@@ -1,0 +1,79 @@
+#!/bin/bash
+# {{ ansible_managed }}
+#
+# Keeps a bare mirror of every GitHub repo owned by {{ git_mirror_owner }}
+# (forks included) and of its wiki, if it has one, in {{ git_mirror_dir }}.
+# restic backs that directory up afterwards.
+#
+# `gh` lists the repos with the login in ~/.config/gh/hosts.yml (private ones
+# included), and git clones them over SSH with the user's key. Neither needs an
+# agent or a keyring, so this works from cron.
+#
+# The mirrors only ever gain things:
+#  - no --prune: a branch or tag deleted on GitHub stays here;
+#  - a repo deleted on GitHub stays here (it's just not updated any more);
+#  - gc.auto=0: commits dropped by a force-push are never garbage-collected,
+#    and the reflog (core.logAllRefUpdates) records the old tips, so
+#    `git reflog <branch>` finds them.
+set -uo pipefail
+
+OWNER="{{ git_mirror_owner }}"
+DEST="{{ git_mirror_dir }}/$OWNER"
+# Fail instead of waiting for a passphrase or a host-key answer nobody will give.
+export GIT_TERMINAL_PROMPT=0
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes"
+
+configure_mirror() {
+    git -C "$1" config gc.auto 0
+    git -C "$1" config fetch.prune false
+    git -C "$1" config core.logAllRefUpdates always
+}
+
+# mirror <url> <dir> - clone it, or update it if it's already here.
+mirror() {
+    local url="$1" dir="$2"
+    if [ -d "$dir" ]; then
+        git -C "$dir" fetch --quiet origin || return 1
+    else
+        git clone --mirror --quiet "$url" "$dir.tmp" || { rm -rf "$dir.tmp"; return 1; }
+        configure_mirror "$dir.tmp"
+        mv "$dir.tmp" "$dir"
+    fi
+}
+
+mkdir -p "$DEST"
+
+if ! REPOS="$(gh repo list "$OWNER" --limit 1000 \
+        --json name,sshUrl,hasWikiEnabled \
+        -q '.[] | [.name, .sshUrl, .hasWikiEnabled] | @tsv')"; then
+    echo "git-mirror: could not list $OWNER's repos (is gh still logged in? gh auth status)"
+    exit 1
+fi
+if [ -z "$REPOS" ]; then
+    echo "git-mirror: GitHub returned no repos for $OWNER"
+    exit 1
+fi
+
+FAILED=()
+COUNT=0
+while IFS=$'\t' read -r name url has_wiki; do
+    COUNT=$((COUNT + 1))
+    if ! mirror "$url" "$DEST/$name.git"; then
+        FAILED+=("$name")
+        continue
+    fi
+    # hasWikiEnabled only means wikis are switched on; the wiki repo exists
+    # once a page has been written. Skip it quietly if there isn't one.
+    if [ "$has_wiki" = "true" ]; then
+        wiki_url="${url%.git}.wiki.git"
+        if [ -d "$DEST/$name.wiki.git" ] || git ls-remote "$wiki_url" >/dev/null 2>&1; then
+            mirror "$wiki_url" "$DEST/$name.wiki.git" || FAILED+=("$name.wiki")
+        fi
+    fi
+done <<< "$REPOS"
+
+echo "git-mirror: $COUNT repos of $OWNER in $DEST"
+if [ -n "${FAILED[*]}" ]; then
+    echo "git-mirror: FAILED: ${FAILED[*]}"
+    exit 1
+fi

@@ -1,0 +1,24 @@
+---
+# Per service, the data exported for the other box: on the primary, what the
+# sync pushes; on the standby, what it received (and, for a failback, what it
+# exports back). Never served directly.
+failover_stage_dir: "{{ docker_dir }}/failover"
+
+# On the primary: SSH key that may only rsync inside failover_stage_dir on
+# the standby (rrsync in its authorized_keys).
+failover_sync_key: "/home/{{ username }}/.ssh/failover_sync"
+
+# How many failed health checks (3 s apart) before the primary gives up the
+# address: 45 s, so a restart of the container is not a failover. A false alarm
+# costs a failback (the address does not move back on its own: nopreempt).
+failover_primary_fall: 15
+
+# One Pushbullet note when a service's last good push to the standby is this
+# old. Well above every sync_minutes, so a standby reboot or update stays quiet.
+failover_sync_max_age_minutes: 60
+
+# LAN route the standby also advertises on Tailscale, so the floating address
+# stays reachable from away while the primary (the usual subnet router) is
+# down. Approve it once in the Tailscale admin console. Empty: no route, and no
+# Tailscale needed.
+failover_tailscale_route: ""

@@ -1,50 +1,153 @@
 ---
-- name: create restic config directory
+- name: Create restic config directory
   ansible.builtin.file:
-    path: "{{ ansible_user_dir }}/.restic"
+    path: "{{ ansible_facts['user_dir'] }}/.restic"
     state: directory
     owner: "{{ username }}"
     mode: '0755'
 
-- name: create restic backup password file
+- name: Create restic backup password file
   ansible.builtin.copy:
-    dest: "{{ ansible_user_dir }}/.restic/.restic_passwd"
+    dest: "{{ ansible_facts['user_dir'] }}/.restic/.restic_passwd"
     content: "{{ restic_backup_password }}"
     owner: "{{ username }}"
     mode: '0600'
+  no_log: true
 
-- name: create restic backup exclude file
+- name: Create restic backup exclude file
   ansible.builtin.copy:
-    dest: "{{ ansible_user_dir }}/.restic/.restic_exclude"
+    dest: "{{ ansible_facts['user_dir'] }}/.restic/.restic_exclude"
     content: "{{ restic_backup_exclude_paths | join('\n') }}"
     owner: "{{ username }}"
     mode: '0755'
 
-- name: make sure bin directory exists
+- name: Make sure bin directory exists
   ansible.builtin.file:
-    path: "{{ ansible_user_dir }}/bin"
+    path: "{{ ansible_facts['user_dir'] }}/bin"
     state: directory
     owner: "{{ username }}"
     mode: '0755'
 
-- name: deploy restic backup script to bin
+- name: Deploy restic backup script to bin
   ansible.builtin.template:
     src: restic-custom-backup.sh.j2
-    dest: "{{ ansible_user_dir }}/bin/restic-custom-backup"
+    dest: "{{ ansible_facts['user_dir'] }}/bin/restic-custom-backup"
     owner: "{{ username }}"
     mode: '0755'
 
-- name: deploy restic health-check report script to bin
+- name: Deploy restic health-check report script to bin
   ansible.builtin.template:
     src: restic-health-check.sh.j2
-    dest: "{{ ansible_user_dir }}/bin/restic-health-check"
+    dest: "{{ ansible_facts['user_dir'] }}/bin/restic-health-check"
     owner: "{{ username }}"
     mode: '0755'
   when: restic_health_check_enabled | default(false)
 
-- name: make sure bin is in PATH
+# The first backup creates the primary repository. The mirrors take their
+# chunker params from it, so on a new host run this role again after that.
+- name: Check whether the primary repository exists
+  ansible.builtin.command:
+    cmd: >
+      /usr/local/bin/restic cat config
+      -r {{ restic_backup_repository }}
+      -p {{ ansible_facts['user_dir'] }}/.restic/.restic_passwd
+  register: restic_backup_primary
+  changed_when: false
+  failed_when: false
+
+- name: Check whether the mirror disks are mounted
+  # Without this guard a disk that failed to mount would get its repo created on
+  # the underlying mountpoint, i.e. on the root filesystem.
+  ansible.builtin.command: mountpoint -q {{ item | dirname }}
+  loop: "{{ restic_mirror_repositories | default([]) }}"
+  register: restic_backup_mirror_mounts
+  changed_when: false
+  failed_when: false
+
+- name: Initialise mirror repositories with the primary's chunker params
+  # `restic copy` cannot create its destination, so each mirror is initialised
+  # once here. Chunker params are inherited from the primary because they cannot
+  # be changed after init. A freshly initialised repo also keeps the mirror's ID
+  # distinct from the primary's: restic caches per repository ID, so a
+  # byte-for-byte clone would share the primary's cache directory.
+  ansible.builtin.command:
+    cmd: >
+      /usr/local/bin/restic init
+      -r {{ item.item }}
+      -p {{ ansible_facts['user_dir'] }}/.restic/.restic_passwd
+      --from-repo {{ restic_backup_repository }}
+      --from-password-file {{ ansible_facts['user_dir'] }}/.restic/.restic_passwd
+      --copy-chunker-params
+    creates: "{{ item.item }}/config"
+  loop: "{{ restic_backup_mirror_mounts.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: restic_backup_primary.rc == 0 and item.rc == 0
+
+# The standby's REST server uses a self-signed certificate (roles/containers/
+# restic_server). Trust exactly that certificate system-wide: restic (Go)
+# reads the system store. It's CA:FALSE, so it can't vouch for anything else.
+- name: Read the standby restic server's TLS certificate
+  ansible.builtin.slurp:
+    src: "{{ restic_server_tls_dir }}/cert.pem"
+  # default: delegate_to is read before `when`, so on a host without
+  # restic_standby_host the undefined variable stopped the play here.
+  delegate_to: "{{ restic_standby_host | default(inventory_hostname) }}"
+  register: restic_backup_standby_cert
+  when: restic_standby_host is defined
+
+- name: Trust the standby restic server's TLS certificate
+  ansible.builtin.copy:
+    content: "{{ restic_backup_standby_cert.content | b64decode }}"
+    dest: "/usr/local/share/ca-certificates/restic-server-{{ restic_standby_host }}.crt"
+    owner: root
+    group: root
+    mode: "0644"
+  become: true
+  when: restic_standby_host is defined
+  notify: Rebuild the system CA store
+
+# The remote mirror check below connects to the standby, so it needs the CA store
+# rebuilt first.
+- name: Rebuild the CA store now
+  ansible.builtin.meta: flush_handlers
+
+- name: Check whether each remote mirror repository is already initialised
+  # No mountpoint/filesystem `creates:` check applies to a remote repo, so
+  # existence is checked the same way the daily backup script checks the
+  # primary: try to read it, and see whether that succeeds.
+  ansible.builtin.command:
+    cmd: >
+      /usr/local/bin/restic snapshots
+      -r {{ item }}
+      -p {{ ansible_facts['user_dir'] }}/.restic/.restic_passwd
+      --json
+  loop: "{{ restic_remote_mirror_repositories | default([]) }}"
+  loop_control:
+    # A REST repository's URL carries its password.
+    label: "{{ item | regex_replace('//[^/@]*@', '//') }}"
+  register: restic_backup_remote_mirror_check
+  changed_when: false
+  failed_when: false
+
+- name: Initialise remote mirror repositories with the primary's chunker params
+  ansible.builtin.command:
+    cmd: >
+      /usr/local/bin/restic init
+      -r {{ item.item }}
+      -p {{ ansible_facts['user_dir'] }}/.restic/.restic_passwd
+      --from-repo {{ restic_backup_repository }}
+      --from-password-file {{ ansible_facts['user_dir'] }}/.restic/.restic_passwd
+      --copy-chunker-params
+  loop: "{{ restic_backup_remote_mirror_check.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item | regex_replace('//[^/@]*@', '//') }}"
+  when: restic_backup_primary.rc == 0 and item.rc != 0
+  changed_when: true
+
+- name: Make sure bin is in PATH
   ansible.builtin.lineinfile:
-    path: "{{ ansible_user_dir }}/.bashrc"
+    path: "{{ ansible_facts['user_dir'] }}/.bashrc"
     line: 'export PATH=$PATH:$HOME/bin'
     regexp: '^export PATH=.*\$HOME/bin'
     state: present

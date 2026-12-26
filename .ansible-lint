@@ -1,0 +1,5 @@
+---
+# ansible-lint config. CI runs it on every push and PR (.github/workflows/lint.yml).
+exclude_paths:
+  - .github/
+  - windows-scripts/

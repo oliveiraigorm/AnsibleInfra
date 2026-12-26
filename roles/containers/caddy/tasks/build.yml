@@ -1,0 +1,64 @@
+---
+# Builds {{ caddy_bin_dir }}/caddy with caddy_plugins. Used by this role and
+# by roles/failover on the standby.
+- name: Create the directory for the custom Caddy binary
+  ansible.builtin.file:
+    path: "{{ caddy_bin_dir }}"
+    state: directory
+    mode: "0755"
+
+# The stock image has no DNS providers, and DNS-01 through Cloudflare needs one.
+# Instead of a custom image, the official builder image compiles a binary with
+# the plugins, and the official caddy:2 container mounts it.
+- name: Pull the Caddy builder image
+  community.docker.docker_image:
+    name: caddy:2-builder
+    source: pull
+    force_source: true
+  register: caddy_builder
+
+- name: Check for the custom Caddy binary
+  ansible.builtin.stat:
+    path: "{{ caddy_bin_dir }}/caddy"
+  register: caddy_bin
+
+- name: List the modules in the custom Caddy binary
+  ansible.builtin.command: "{{ caddy_bin_dir }}/caddy list-modules"
+  register: caddy_modules_before
+  changed_when: false
+  check_mode: false
+  when: caddy_bin.stat.exists
+
+# Only when a new caddy:2-builder came out, the binary is missing, or it lacks
+# a plugin listed in caddy_plugins. Takes a few minutes (a Go build). Force it
+# with -e caddy_rebuild=true.
+- name: Build Caddy with its plugins
+  community.docker.docker_container:
+    name: caddy-build
+    image: caddy:2-builder
+    command: >-
+      xcaddy build
+      {% for p in caddy_plugins %}--with {{ p.package }} {% endfor %}
+      --output /out/caddy
+    volumes:
+      - "{{ caddy_bin_dir }}:/out"
+    detach: false
+    auto_remove: true
+    state: started
+  when: >-
+    caddy_builder is changed
+    or not caddy_bin.stat.exists
+    or (caddy_plugins | map(attribute='module')
+        | reject('in', caddy_modules_before.stdout | default(''))
+        | list | length > 0)
+    or (caddy_rebuild | default(false) | bool)
+  register: caddy_build
+
+- name: Check that the binary has every plugin
+  ansible.builtin.command: "{{ caddy_bin_dir }}/caddy list-modules"
+  register: caddy_modules
+  changed_when: false
+  check_mode: false
+  failed_when: >-
+    caddy_plugins | map(attribute='module')
+    | reject('in', caddy_modules.stdout) | list | length > 0

@@ -1,2 +1,16 @@
 ---
-container_name: caddy
+caddy_container_name: caddy
+# The Cloudflare zone of home_domain. Set it for a domain like example.co.uk.
+caddy_dns_zone: "{{ home_domain.split('.')[-2:] | join('.') }}"
+# Caddy built with these plugins (see tasks), mounted into the official
+# caddy:2 container. `module` is the name `caddy list-modules` shows; a binary
+# without one of them is rebuilt.
+caddy_bin_dir: "{{ docker_dir }}/{{ caddy_container_name }}/bin"
+caddy_plugins:
+  # DNS-01 certificates through Cloudflare for the home_domain names (every
+  # site is LAN/VPN only).
+  - package: github.com/caddy-dns/cloudflare
+    module: dns.providers.cloudflare
+  # Start containers on request (roles/containers/sablier).
+  - package: github.com/sablierapp/sablier-caddy-plugin@v1.0.2
+    module: http.handlers.sablier

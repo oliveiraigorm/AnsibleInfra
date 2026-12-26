@@ -1,2 +1,2 @@
 ---
-container_name: jackett
+jackett_container_name: jackett

@@ -1,0 +1,8 @@
+---
+# Mirrors of every GitHub repo owned by git_mirror_owner (forks included, orgs
+# not), refreshed by the restic backup's pre-backup step and backed up under
+# the `github` tag. The script lists the repos with the host's `gh` login and
+# clones them with its SSH key.
+git_mirror_owner: your-github-user
+git_mirror_dir: "{{ ansible_facts['user_dir'] }}/backups/git"
+git_mirror_script: "{{ ansible_facts['user_dir'] }}/bin/git-mirror-backup"

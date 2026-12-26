@@ -1,3 +1,21 @@
+# How often (seconds) Netdata collects and stores metrics. The default of 1
+# uses a lot of CPU on a small machine. Collectors that set their own interval
+# use it only if it is longer than this one.
+[db]
+    update every = {{ netdata_update_every }}
+{% if netdata_db_mode is defined %}
+    # netdata_db_mode: ram keeps the history in memory only (an SD card
+    # wears out under the default dbengine's constant writes).
+    mode = {{ netdata_db_mode }}
+    retention = {{ netdata_db_retention_seconds | default(10800) }}
+{% endif %}
+
+{% if netdata_bind_to is defined %}
+# Where the dashboard listens (default: every address). Netdata has no login.
+[web]
+    bind to = {{ netdata_bind_to }}
+
+{% endif %}
 # In "auto" mode Netdata only charts the root filesystem and skips
 # secondary/removable mounts, so the external NTFS drives never get a
 # disk.space chart (and therefore never trigger the disk_space_usage

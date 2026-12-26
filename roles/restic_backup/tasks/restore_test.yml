@@ -1,0 +1,73 @@
+---
+- name: Check that the restore test has something to restore
+  ansible.builtin.assert:
+    that: restic_backup_restore_test_vaultwarden or restic_backup_restore_test_databases | length > 0
+    fail_msg: "Set restic_backup_restore_test_databases, or back up vaultwarden"
+    quiet: true
+
+- name: Deploy restic restore test script to bin
+  ansible.builtin.template:
+    src: restic-restore-test.sh.j2
+    dest: "{{ ansible_facts['user_dir'] }}/bin/restic-restore-test"
+    owner: "{{ username }}"
+    mode: '0755'
+
+# The job runs as a normal user, who can't create files in /var/log.
+- name: Create the restore test log file
+  ansible.builtin.file:
+    path: /var/log/restic-restore-test.log
+    state: touch
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: '0640'
+    modification_time: preserve
+    access_time: preserve
+  become: true
+  when: restic_backup_restore_test_cron_enabled
+
+- name: Install logrotate config for the restore test log
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/restic-restore-test
+    content: |
+      /var/log/restic-restore-test.log {
+          monthly
+          rotate 12
+          compress
+          missingok
+          notifempty
+          create 640 {{ username }} {{ username }}
+      }
+    owner: root
+    group: root
+    mode: '0644'
+  become: true
+  when: restic_backup_restore_test_cron_enabled
+
+- name: Restic Restore Test (monthly)
+  ansible.builtin.cron:
+    name: "Restic Restore Test"
+    user: "{{ ansible_user }}"
+    job: "{{ ansible_facts['user_dir'] }}/bin/restic-restore-test >> /var/log/restic-restore-test.log 2>&1"
+    day: "{{ restic_backup_restore_test_day }}"
+    hour: "{{ restic_backup_restore_test_hour }}"
+    minute: "{{ restic_backup_restore_test_minute }}"
+    state: "{{ 'present' if restic_backup_restore_test_cron_enabled else 'absent' }}"
+
+# A power cut or a kill can leave restored data behind. This removes it, and
+# never touches a test that is running.
+- name: Restic Restore Test cleanup at boot
+  ansible.builtin.cron:
+    name: "Restic Restore Test cleanup at boot"
+    user: "{{ ansible_user }}"
+    job: "{{ ansible_facts['user_dir'] }}/bin/restic-restore-test --cleanup >> /var/log/restic-restore-test.log 2>&1"
+    special_time: reboot
+    state: "{{ 'present' if restic_backup_restore_test_cron_enabled else 'absent' }}"
+
+- name: Restic Restore Test cleanup (daily)
+  ansible.builtin.cron:
+    name: "Restic Restore Test cleanup"
+    user: "{{ ansible_user }}"
+    job: "{{ ansible_facts['user_dir'] }}/bin/restic-restore-test --cleanup >> /var/log/restic-restore-test.log 2>&1"
+    hour: "{{ restic_backup_restore_test_cleanup_hour }}"
+    minute: "{{ restic_backup_restore_test_cleanup_minute }}"
+    state: "{{ 'present' if restic_backup_restore_test_cron_enabled else 'absent' }}"

@@ -1,0 +1,396 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Monthly restore test: restores Vaultwarden and the configured Postgres
+# databases from the off-site restic repository into throwaway containers,
+# checks them, removes everything and sends one notification. What it covers and
+# what not: roles/restic_backup/README.md.
+#
+#   restic-restore-test                      the whole test
+#   restic-restore-test --no-notify          no notification
+#   restic-restore-test --no-live-counts     don't compare with production
+#                                            (on a host that doesn't run it)
+#   restic-restore-test --cleanup            only remove what a killed run left
+#                                            (cron: at boot and daily)
+#
+# The outer run holds the lock, starts the checks as a child under `timeout`,
+# and always cleans up after it, however it ended.
+#
+# The output goes to a log: no row data in it. psql can quote some in an error,
+# so only its error codes are printed.
+set -euo pipefail
+umask 077
+export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
+
+RESTIC_PASSWD="{{ ansible_facts['user_dir'] }}/.restic/.restic_passwd"
+REPO="{{ restic_backup_restore_test_repository }}"
+SOURCE_HOST="{{ restic_backup_restore_test_source_host }}"
+DUMP_DIR="{{ ansible_facts['user_dir'] }}/backups/db"
+VW_PATH="{{ docker_dir }}/vaultwarden/data"
+LIVE_PG="{{ postgres_container_name | default('postgres') }}"
+MAX_AGE_DAYS={{ restic_backup_restore_test_max_age_days }}
+MIN_FREE_GB={{ restic_backup_restore_test_min_free_gb }}
+MIN_PERCENT={{ restic_backup_restore_test_min_percent }}
+TIMEOUT_MINUTES={{ restic_backup_restore_test_timeout_minutes }}
+declare -A FALLBACK_IMAGE=(
+{% for container, image in restic_backup_restore_test_images.items() %}
+    [{{ container }}]="{{ image }}"
+{% endfor %}
+)
+DATABASES=({{ restic_backup_restore_test_databases | map(attribute='name') | map('quote') | join(' ') }})
+CHECK_VAULTWARDEN={{ 'yes' if restic_backup_restore_test_vaultwarden else 'no' }}
+
+# The checks to run, from roles/restic_backup's settings.
+configured_checks() {
+{% for db in restic_backup_restore_test_databases %}
+    check_database {{ db.name | quote }} {{ db.owner | quote }} {{ db.tables | default([]) | map('quote') | join(' ') }}
+{% endfor %}
+{% if restic_backup_restore_test_vaultwarden %}
+    check_vaultwarden
+{% endif %}
+    return 0
+}
+{% raw %}
+BASE="$HOME/.cache/restic-restore-test"
+LABEL="restic.restore-test"
+SELF="$(readlink -f "$0")"
+
+log() { echo "$(date '+%F %T') $*"; }
+
+# --- The checks (child process) ----------------------------------------------
+
+# Both files are read by the outer run, for the notification.
+step() { log "$1"; echo "$1" > "$WORK/step"; }
+fail() { log "FAILED: $1"; echo "$1" > "$WORK/reason"; exit 1; }
+
+# The image the production container runs, by ID; never pulled.
+image_for() {
+    local image
+    image="$(docker container inspect -f '{{.Image}}' "$1" 2>/dev/null)" || image="${FALLBACK_IMAGE[$1]}"
+    docker image inspect "$image" >/dev/null 2>&1 || fail "no image for $1 on this host"
+    echo "$image"
+}
+
+# run_container <name> <memory> <docker run arguments...>
+run_container() {
+    local name="$1" memory="$2"
+    shift 2
+    docker run -d --pull never --name "$NAME-$name" --network "$NAME" \
+        --label "$LABEL=$RUN" --memory "$memory" --memory-swap "$memory" \
+        --cpu-shares 128 --restart no --no-healthcheck "$@" >/dev/null \
+        || fail "could not start the $name container"
+}
+
+# wait_for <name> <seconds> <command run inside the container...>
+wait_for() {
+    local name="$1" deadline=$((SECONDS + $2)) state
+    shift 2
+    until docker exec "$NAME-$name" "$@" >/dev/null 2>&1; do
+        state="$(docker inspect -f '{{.State.Status}}, exit {{.State.ExitCode}}, out of memory: {{.State.OOMKilled}}' "$NAME-$name")"
+        [[ "$state" == running* ]] || fail "the $name container stopped ($state)"
+        [ "$SECONDS" -lt "$deadline" ] || fail "the $name container did not become ready"
+        sleep 3
+    done
+}
+
+http_status() {
+    docker exec "$NAME-$1" curl -s -m 30 -o /dev/null -w '%{http_code}' "$2" || true
+}
+
+too_old() { [ $(($(date +%s) - $1)) -gt $((MAX_AGE_DAYS * 86400)) ]; }
+
+# Sets SNAPSHOT to the newest snapshot with this tag and path.
+find_snapshot() {
+    local found time
+    found="$(jq -r --arg tag "$1" --arg path "$2" '
+        [.[] | select((.tags // [] | index($tag)) and (.paths | index($path)))]
+        | max_by(.time) // empty | "\(.id) \(.time)"' "$WORK/snapshots.json")"
+    [ -n "$found" ] || fail "no $1 snapshot"
+    read -r SNAPSHOT time <<<"$found"
+    ! too_old "$(date -d "$time" +%s)" || fail "the newest $1 snapshot is older than $MAX_AGE_DAYS days"
+}
+
+restic_read() { restic --no-lock -p "$RESTIC_PASSWD" -r "$REPO" "$@"; }
+
+restore() {
+    local target="$1"
+    shift
+    restic_read restore "$SNAPSHOT" --quiet --target "$target" "$@" || fail "restic restore failed"
+}
+
+sandbox_sql() { docker exec "$NAME-$1" psql -XqtA -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -U "$2" -d "$1" -c "$3"; }
+
+# The only contact with production: a SELECT in a read-only session.
+live_sql() {
+    docker exec -e PGOPTIONS="-c default_transaction_read_only=on" "$LIVE_PG" \
+        psql -XqtA -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -U postgres -d "$1" -c "$2"
+}
+
+check_preflight() {
+    step "Preflight"
+    local tool dir free
+    for tool in docker restic jq python3 openssl; do
+        command -v "$tool" >/dev/null || fail "$tool is not installed"
+    done
+    docker info >/dev/null 2>&1 || fail "Docker is not running"
+    for dir in "$WORK" "$(docker info -f '{{.DockerRootDir}}')"; do
+        # Docker Desktop's directory isn't visible here.
+        [ -e "$dir" ] || continue
+        free="$(df --output=avail -BG "$dir" | tail -1 | tr -dc 0-9)"
+        [ "$free" -ge "$MIN_FREE_GB" ] || fail "less than $MIN_FREE_GB GB free"
+    done
+    if [ "${#DATABASES[@]}" -gt 0 ]; then PG_IMAGE="$(image_for postgres)"; fi
+    if [ "$CHECK_VAULTWARDEN" = yes ]; then VW_IMAGE="$(image_for vaultwarden)"; fi
+    # No route out and, with the isolated gateway, none to this host either.
+    docker network create --internal --label "$LABEL=$RUN" \
+        -o com.docker.network.bridge.gateway_mode_ipv4=isolated "$NAME" >/dev/null \
+        || fail "could not create the network"
+    [ "$(docker network inspect -f '{{.Internal}}' "$NAME")" = true ] || fail "the network is not internal"
+}
+
+check_snapshots() {
+    step "Find the snapshots"
+    restic_read snapshots --json --host "$SOURCE_HOST" > "$WORK/snapshots.json" \
+        || fail "could not read the off-site repository"
+    if [ "${#DATABASES[@]}" -gt 0 ]; then
+        find_snapshot postgres "$DUMP_DIR"; PG_SNAPSHOT="$SNAPSHOT"
+    fi
+    if [ "$CHECK_VAULTWARDEN" = yes ]; then
+        find_snapshot vaultwarden "$VW_PATH"; VW_SNAPSHOT="$SNAPSHOT"
+    fi
+}
+
+# check_database <name> <owner> [table...]
+check_database() {
+    local db="$1" owner="$2" dump="$WORK/pg$DUMP_DIR/$1.sql" code table restored live
+    shift 2
+    step "$db: restore the database dump"
+    SNAPSHOT="$PG_SNAPSHOT"
+    restore "$WORK/pg" --include "$DUMP_DIR/$db.sql"
+    [ -s "$dump" ] || fail "the snapshot has no $db dump"
+    # A failed pg_dump leaves the previous dump in a new snapshot.
+    ! too_old "$(stat -c %Y "$dump")" || fail "the dump is older than $MAX_AGE_DAYS days"
+    [[ "$(tail -c 4096 "$dump")" == *"PostgreSQL database dump complete"* ]] || fail "the dump is cut off"
+
+    step "$db: load the dump into Postgres"
+    docker volume create --label "$LABEL=$RUN" "$NAME-$db" >/dev/null || fail "could not create the volume"
+    printf '%s\n' "POSTGRES_USER=$owner" "POSTGRES_DB=$db" "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > "$WORK/pg.env"
+    run_container "$db" 256m --env-file "$WORK/pg.env" -v "$NAME-$db:/var/lib/postgresql/data" \
+        "$PG_IMAGE" postgres -c fsync=off -c full_page_writes=off
+    # Over TCP: the image's first-start server only listens on the socket.
+    wait_for "$db" 180 pg_isready -q -h 127.0.0.1 -U "$owner" -d "$db"
+    # `-f -` makes psql name the line of an error.
+    if ! docker exec -i "$NAME-$db" psql -Xq -f - -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate \
+            -U "$owner" -d "$db" < "$dump" >/dev/null 2>"$WORK/psql.err"; then
+        code="$(grep -oE '[0-9]+: ERROR: +[0-9A-Z]{5}' "$WORK/psql.err" | head -1 || true)"
+        fail "the dump did not load (line ${code:-unknown})"
+    fi
+    rm -f "$dump"
+
+    step "$db: compare the row counts"
+    [ "$(sandbox_sql "$db" "$owner" "SELECT count(*) FROM pg_stat_user_tables")" -gt 0 ] || fail "the database has no tables"
+    for table in "$@"; do
+        restored="$(sandbox_sql "$db" "$owner" "SELECT count(*) FROM $table")" || fail "could not count $table"
+        [ "$restored" -gt 0 ] || fail "$table is empty"
+        [ "$LIVE_COUNTS" = yes ] || continue
+        live="$(live_sql "$db" "SELECT count(*) FROM $table")" || fail "could not count $table in production"
+        [ $((restored * 100)) -ge $((live * MIN_PERCENT)) ] \
+            || fail "$table has less than $MIN_PERCENT% of production's rows"
+    done
+}
+
+check_vaultwarden() {
+    step "Vaultwarden: restore and check the database"
+    local data="$WORK/vw$VW_PATH" copy status
+    SNAPSHOT="$VW_SNAPSHOT"
+    restore "$WORK/vw" --include "$VW_PATH"
+    [ -s "$data/rsa_key.pem" ] || fail "rsa_key.pem is missing"
+    # As in a real recovery, only the consistent copy counts. config.json would
+    # override the sandbox's settings.
+    copy="$(find "$data" -maxdepth 1 -name 'db_*.sqlite3' | sort | tail -1)"
+    [ -n "$copy" ] || fail "the snapshot has no database copy"
+    ! too_old "$(stat -c %Y "$copy")" || fail "the database copy is older than $MAX_AGE_DAYS days"
+    rm -f "$data"/db.sqlite3* "$data"/config.json*
+    mv "$copy" "$data/db.sqlite3"
+    python3 -I - "$data/db.sqlite3" 2>/dev/null <<'PY' || fail "the database is damaged or has no items"
+import sqlite3, sys
+db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+ok = db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+sys.exit(not (ok and db.execute("SELECT count(*) FROM ciphers").fetchone()[0] > 0))
+PY
+
+    step "Vaultwarden: start the server"
+    # --mount, not -v: -v would create a missing directory, as root.
+    run_container vaultwarden 128m --user "$(id -u):$(id -g)" -e ROCKET_PORT=8080 \
+        --mount "type=bind,src=$data,dst=/data" "$VW_IMAGE"
+    wait_for vaultwarden 120 curl -s -m 10 -o /dev/null http://127.0.0.1:8080/alive
+    status="$(http_status vaultwarden http://127.0.0.1:8080/alive)"
+    [ "$status" = 200 ] || fail "/alive answered $status"
+}
+
+if [ "${1:-}" = __checks ]; then
+    RUN="$2" LIVE_COUNTS="$3"
+    WORK="$BASE/$RUN" NAME="restore-test-$RUN"
+    check_preflight
+    check_snapshots
+    configured_checks
+    exit 0
+fi
+
+# --- The outer run -----------------------------------------------------------
+
+NOTIFY=yes LIVE_COUNTS=yes CLEANUP=no
+for arg in "$@"; do
+    case "$arg" in
+        --no-notify) NOTIFY=no ;;
+        --no-live-counts) LIVE_COUNTS=no ;;
+        --cleanup) CLEANUP=yes ;;
+        *) echo "Usage: $(basename "$0") [--no-notify] [--no-live-counts] | --cleanup" >&2; exit 2 ;;
+    esac
+done
+
+mkdir -p "$BASE"
+chmod 0700 "$BASE"
+docker_up() { timeout 30 docker info >/dev/null 2>&1; }
+
+if [ "$CLEANUP" = yes ]; then
+    # At boot Docker may still be starting. Waited for before taking the lock,
+    # so that a test isn't held up.
+    until docker_up || [ "$SECONDS" -ge 600 ]; do sleep 10; done
+fi
+
+# The checks inherit the lock, so it holds until the last process is gone.
+# A test waits a moment for it, in case a cleanup has it.
+exec 9>"$BASE/lock"
+if [ "$CLEANUP" = yes ]; then
+    flock -n 9 || { log "cleanup: a restore test is running, nothing removed"; exit 1; }
+else
+    flock -w 60 9 || { log "a restore test is already running, skipped"; exit 1; }
+fi
+renice -n 19 -p $$ >/dev/null 2>&1 || true
+ionice -c 3 -p $$ 2>/dev/null || true
+
+# remove_docker <label filter>: false if something is left. Retried, because
+# an interrupted `docker run` can still create its container a moment later.
+remove_docker() {
+    local filter="label=$1" ids try
+    for try in 1 2 3 4; do
+        [ "$try" = 1 ] || sleep 3
+        ids="$(timeout 60 docker ps -aq --filter "$filter")" || continue
+        [ -z "$ids" ] || xargs -r timeout 120 docker rm -fv <<<"$ids" >/dev/null 2>&1 || true
+        ids="$(timeout 60 docker network ls -q --filter "$filter")" || continue
+        [ -z "$ids" ] || xargs -r timeout 60 docker network rm <<<"$ids" >/dev/null 2>&1 || true
+        ids="$(timeout 60 docker volume ls -q --filter "$filter")" || continue
+        [ -z "$ids" ] || xargs -r timeout 60 docker volume rm <<<"$ids" >/dev/null 2>&1 || true
+        ids="$(timeout 60 docker ps -aq --filter "$filter" && timeout 60 docker network ls -q --filter "$filter" \
+            && timeout 60 docker volume ls -q --filter "$filter")" || continue
+        [ -n "$ids" ] || return 0
+    done
+    return 1
+}
+
+# Removes what a run that was killed outright left behind, and logs it. Only
+# with the lock held: then nothing with this label or path is in use. The
+# containers go first, so none can still write to the files.
+remove_leftovers() {
+    local filter="label=$LABEL" left dir status=0
+    if docker_up; then
+        left="$({ docker ps -a --filter "$filter" --format 'container {{.Names}}'
+            docker network ls --filter "$filter" --format 'network {{.Name}}'
+            docker volume ls --filter "$filter" --format 'volume {{.Name}}'; } | paste -sd, | sed 's/,/, /g')" || status=1
+        if remove_docker "$LABEL"; then
+            [ -z "$left" ] || log "removed leftovers: $left"
+        else
+            log "could not remove all leftovers: ${left:-unknown}"
+            status=1
+        fi
+    else
+        log "Docker is not running: containers and volumes were not checked for leftovers"
+        status=1
+    fi
+    for dir in "$BASE"/[0-9]*-[0-9]*/; do
+        [ -d "$dir" ] || continue
+        if rm -rf -- "$dir"; then
+            log "removed leftovers: $dir"
+        else
+            log "could not remove $dir"
+            status=1
+        fi
+    done
+    return "$status"
+}
+
+if [ "$CLEANUP" = yes ]; then
+    code=0
+    remove_leftovers || code=1
+    exit "$code"
+fi
+
+checked_names() {
+    local names=("${DATABASES[@]}")
+    [ "$CHECK_VAULTWARDEN" = no ] || names+=(vaultwarden)
+    printf '%s\n' "${names[@]}" | paste -sd, | sed 's/,/, /g'
+}
+
+RUN="$(date +%Y%m%d%H%M%S)-$$"
+WORK="$BASE/$RUN"
+CHILD=""
+RESULT="stopped before the end"
+
+finish() {
+    trap '' INT TERM HUP
+    trap - EXIT
+    set +e
+    if [ -n "$CHILD" ]; then
+        kill "$CHILD" 2>/dev/null
+        wait "$CHILD" 2>/dev/null
+        rm -f "$WORK/reason"  # only says how the checks were killed
+    fi
+    if [ -n "$RESULT" ] && [ -s "$WORK/step" ]; then
+        RESULT="$(cat "$WORK/step"): $(cat "$WORK/reason" 2>/dev/null || echo "$RESULT")"
+    fi
+    # The containers first, so none can still write to the files. If Docker is
+    # down, `--cleanup` removes them later.
+    local clean=yes
+    { docker_up && remove_docker "$LABEL=$RUN"; } || clean=no
+    rm -rf -- "${WORK:?}"
+    if [ "$clean" = no ] || [ -e "$WORK" ]; then
+        log "cleanup left something behind (label $LABEL=$RUN)"
+        RESULT="${RESULT:+$RESULT; }cleanup left something behind"
+    fi
+
+    local title body took=$(((SECONDS + 59) / 60))
+    if [ -z "$RESULT" ]; then
+        title="OK - Restore test ($(hostname))"
+        body="Restored from the off-site backup and checked in $took min: $(checked_names)."
+    else
+        title="FAILED - Restore test ($(hostname))"
+        body="$RESULT"
+    fi
+    log "$title: $body"
+    if [ "$NOTIFY" = yes ]; then
+        timeout 120 pushbullet "$body" "$title" || log "the notification was NOT sent (exit $?)"
+    fi
+    # Explicit: a bare `exit` in a trap keeps the status from before the trap.
+    if [ -z "$RESULT" ]; then exit 0; else exit 1; fi
+}
+trap finish EXIT
+trap 'RESULT=interrupted; exit 1' INT TERM HUP
+
+log "Restore test started"
+remove_leftovers || true
+mkdir "$WORK"
+
+timeout -k 60 "${TIMEOUT_MINUTES}m" bash "$SELF" __checks "$RUN" "$LIVE_COUNTS" </dev/null &
+CHILD=$!
+code=0
+wait "$CHILD" || code=$?
+CHILD=""
+case "$code" in
+    0) RESULT="" ;;
+    124 | 137)
+        rm -f "$WORK/reason"
+        RESULT="stopped after $TIMEOUT_MINUTES min"
+        ;;
+    *) RESULT="unexpected error (exit $code)" ;;
+esac
+{% endraw %}

@@ -1,0 +1,119 @@
+#!/bin/bash
+# {{ ansible_managed }}
+# Failover of {{ failover_services | map(attribute='name') | join(', ') }} behind {{ failover_vip }} (roles/failover).
+#
+#   failover active           exit 0 if this box holds the address
+#   failover healthy [svc]    exit 0 if every service (or just svc) answers here
+#   failover push <service>   primary, from cron: export and send to the standby
+#   failover export <service> write the service's data to its stage dir
+#   failover import <service> load the stage dir into the live service
+#   failover start|stop <service>
+#   failover notify <state>   called by keepalived: master | backup | fault
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+VIP={{ failover_vip }}
+STAGE_ROOT={{ failover_stage_dir }}
+SERVICES="{{ failover_services | map(attribute='name') | join(' ') }}"
+ROLE={{ 'primary' if inventory_hostname == failover_primary else 'standby' }}
+
+log() { logger -t failover "$*"; echo "$*"; }
+# In the background: with the internet down a note takes up to 45 s to fail,
+# and a takeover must not wait for it. A failure is in journalctl -t pushbullet.
+alert() { /usr/bin/pushbullet "$*" "failover on $(hostname)" >/dev/null 2>&1 & }
+active() { ip -4 -o addr show | grep -qw "${VIP//./\\.}"; }
+
+load() {
+    SERVICE=$1
+    STAGE=$STAGE_ROOT/$SERVICE
+    # Defines CONTAINERS, healthy, export_data and import_data.
+    . "/etc/failover/$SERVICE.sh"
+}
+
+# Runs at the end of every push, also one that failed or found an earlier one
+# hanging: one note when the last good sync is too old. The next good sync
+# resets it. A note that could not be sent is tried again on the next push.
+check_synced() {
+    set +e
+    local synced=$STAGE_ROOT/.$SERVICE.synced noted=$STAGE_ROOT/.$SERVICE.stale age
+    # Never synced: count from the first try.
+    [ -e "$synced" ] || touch "$synced"
+    age=$(( ($(date +%s) - $(stat -c %Y "$synced")) / 60 ))
+    if [ "$age" -lt {{ failover_sync_max_age_minutes }} ]; then
+        [ ! -e "$noted" ] || { rm -f "$noted"; log "$SERVICE: syncing again"; }
+    elif [ ! -e "$noted" ]; then
+        log "$SERVICE: last synced $age min ago"
+        /usr/bin/pushbullet "$SERVICE last synced to {{ failover_standby }} $age min ago, so its copy there is old. See journalctl -t failover-push" \
+            "failover on $(hostname)" && touch "$noted"
+    fi
+}
+
+running() { docker ps -q -f "name=^$1\$" | grep -q .; }
+
+case "${1:-}" in
+active)
+    active ;;
+healthy)
+    for s in ${2:-$SERVICES}; do load "$s"; healthy || exit 1; done ;;
+export)
+    load "$2"; mkdir -p "$STAGE"; export_data ;;
+import)
+    load "$2"; import_data ;;
+start)
+    load "$2"; docker start $CONTAINERS >/dev/null ;;
+stop)
+    load "$2"; docker stop $CONTAINERS >/dev/null 2>&1 || true ;;
+push)
+    # Only while this box holds the address: after a failover the standby's
+    # copy is the live one and must not be overwritten.
+    active || exit 0
+    load "$2"
+    trap check_synced EXIT
+    exec 9>"/tmp/failover-$SERVICE.lock"; flock -n 9 || exit 0
+    mkdir -p "$STAGE"
+    export_data
+    rsync -a --delete \
+        -e "ssh -i {{ failover_sync_key }} -o BatchMode=yes -o StrictHostKeyChecking=accept-new" \
+        "$STAGE"/ "{{ username }}@{{ hostvars[failover_standby].failover_lan_ip }}:$SERVICE/"
+    touch "$STAGE_ROOT/.$SERVICE.synced" ;;
+notify)
+    STATE=$2
+    log "now $STATE"
+    if [ "$ROLE" = primary ]; then
+        # The primary's services keep running; the push only runs while it
+        # holds the address.
+        if [ "$STATE" = master ]; then
+            # No push ran without the address: count the copies' age from now.
+            # -c: never create it as root, the push's user has to touch it.
+            for s in $SERVICES; do touch -c "$STAGE_ROOT/.$s.synced"; done
+            alert "holds the address $VIP"
+        else
+            alert "gave up the address $VIP ($STATE)"
+        fi
+        exit 0
+    fi
+    case "$STATE" in
+    master)
+        for s in $SERVICES; do
+            load "$s"
+            if import_data; then
+                docker start $CONTAINERS >/dev/null
+                log "$s: started from the synced copy"
+                alert "took $VIP: $s started from the synced copy"
+            else
+                log "$s: no synced copy, NOT started"
+                alert "took $VIP, but $s has no synced copy and was NOT started"
+            fi
+        done ;;
+    backup|fault)
+        for s in $SERVICES; do
+            load "$s"
+            if running "${CONTAINERS%% *}" || running "${CONTAINERS##* }"; then
+                docker stop $CONTAINERS >/dev/null 2>&1 || true
+                alert "gave up $VIP ($STATE): $s stopped"
+            fi
+        done ;;
+    esac ;;
+*)
+    sed -n '4,11p' "$0"; exit 2 ;;
+esac

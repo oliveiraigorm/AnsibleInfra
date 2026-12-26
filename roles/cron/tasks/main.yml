@@ -1,103 +1,149 @@
 ---
+- name: Create the log directory of the copy jobs
+  ansible.builtin.file:
+    path: "{{ cron_log_dir }}"
+    state: directory
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: "0755"
+
+- name: Install the logrotate config of the copy jobs
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/backup-copies
+    content: |
+      {{ cron_log_dir }}/*.log {
+          su {{ username }} {{ username }}
+          weekly
+          rotate 8
+          compress
+          missingok
+          notifempty
+      }
+    owner: root
+    group: root
+    mode: "0644"
+
 - name: Restic Backup Job
   ansible.builtin.cron:
     name: "Restic Backup Job"
-    user: "{{  ansible_user  }}"
-    job: /home/igor/bin/restic-custom-backup
-    minute: "00"
-    hour: "5"
-    state: present
-
-# wd-1000 is the primary drive; replicate it out to sk-1000 and es-500.
-- name: "Backup from WD-1000 to SK-1000"
-  ansible.builtin.cron:
-    name: "Backup from WD-1000 to SK-1000"
-    user: "{{  ansible_user  }}"
-    minute: "00"
-    hour: "07"
-    job: >
-      mountpoint /home/igor/mnt/sk-1000 &&
-      curl https://hc-ping.com/<hidden-id>/start &&
-      rsync -a /home/igor/mnt/wd-1000/Backup /home/igor/mnt/wd-1000/restic_backups /home/igor/mnt/sk-1000/ &&
-      curl https://hc-ping.com/<hidden-id> ||
-      curl https://hc-ping.com/<hidden-id>/fail
-    state: present
-
-# - name: "Backup from SK-1000 to Onedrive-IPT"
-#   ansible.builtin.cron:
-#     name: "Backup from SK-1000 to Onedrive-IPT"
-#     user: "{{  ansible_user  }}"
-#     minute: "00"
-#     hour: "05"
-#     job: 'rclone copy --max-age 240h --no-traverse /home/igor/mnt/sk-1000/Backup onedrive-ipt:/Backup && curl https://hc-ping.com/<hidden-id>'
-#     state: present
-
-- name: "Backup from WD-1000 to ES-500"
-  ansible.builtin.cron:
-    name: "Backup from WD-1000 to ES-500"
-    user: "{{  ansible_user  }}"
-    minute: "00"
-    hour: "06"
-    job: >
-      mountpoint /home/igor/mnt/es-500 &&
-      curl https://hc-ping.com/<hidden-id>/start &&
-      rsync -a /home/igor/mnt/wd-1000/Backup /home/igor/mnt/wd-1000/restic_backups /home/igor/mnt/es-500/ &&
-      curl https://hc-ping.com/<hidden-id> ||
-      curl https://hc-ping.com/<hidden-id>/fail
-    state: present
-
-- name: "DuckDNS Update"
-  ansible.builtin.cron:
-    name: "DuckDNS Update"
     user: "{{ ansible_user }}"
-    minute: "*/5"
-    job: 'IPV6=$(curl -s6 https://ifconfig.co) && curl -s "https://www.duckdns.org/update?domains=yourdomain&token={{ duckdns_token }}&ip=&ipv6=$IPV6" > /dev/null'
+    job: "/home/{{ username }}/bin/restic-custom-backup"
+    minute: "00"
+    hour: "3"
     state: present
+
+# The primary drive goes out to each replica drive.
+#
+# In every copy job below, the start ping ends with `;`, not `&&`: a copy must
+# run even when healthchecks.io is down. Only the result of the guards and the
+# copy picks the success or the fail ping. The whole chain is wrapped in
+# `{ ...; }` so the log captures every command's output, not just the last one's.
+- name: "Copy the primary drive to each replica drive"
+  vars:
+    cron_replica: "/home/{{ username }}/mnt/{{ item.name }}"
+  ansible.builtin.cron:
+    name: "Backup from {{ cron_primary_drive | basename }} to {{ item.name }}"
+    user: "{{ ansible_user }}"
+    minute: "{{ item.minute }}"
+    hour: "{{ item.hour }}"
+    job: >
+      { curl -fsS -m 10 -o /dev/null https://hc-ping.com/{{ item.healthcheck_id }}/start ;
+      if mountpoint {{ cron_replica }} &&
+      [ "$(df --output=avail -BG {{ cron_replica }} | tail -1 | tr -dc 0-9)" -ge {{ item.min_free_gb | default(20) }} ] &&
+      /usr/local/bin/restic -r {{ cron_replica }}/restic_backups -p {{ cron_restic_passwd }}
+      copy --from-repo {{ cron_primary_drive }}/restic_backups --from-password-file {{ cron_restic_passwd }} &&
+      rsync -a {{ cron_drive_mirror_folders | map('regex_replace', '^', cron_primary_drive ~ '/') | join(' ') }} {{ cron_replica }}/ ;
+      then curl -fsS -m 10 -o /dev/null https://hc-ping.com/{{ item.healthcheck_id }} ;
+      else curl -fsS -m 10 -o /dev/null https://hc-ping.com/{{ item.healthcheck_id }}/fail ; fi ; }
+      >> {{ cron_log_dir }}/{{ item.name }}.log 2>&1
+    state: present
+  loop: "{{ cron_drive_mirrors }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# The standby's REST server is append-only and capped (roles/containers/
+# restic_server): when the copy outgrows the cap, the upload fails and this job
+# alerts, instead of filling the standby's disk.
+- name: "Copy the restic repository to each remote"
+  ansible.builtin.cron:
+    name: "Backup from {{ cron_primary_drive | basename }} to {{ item.name }}"
+    user: "{{ ansible_user }}"
+    minute: "{{ item.minute }}"
+    hour: "{{ item.hour }}"
+    job: >
+      { curl -fsS -m 10 -o /dev/null https://hc-ping.com/{{ item.healthcheck_id }}/start ;
+      if /usr/local/bin/restic -r {{ item.repository }} -p {{ cron_restic_passwd }}
+      copy --from-repo {{ cron_primary_drive }}/restic_backups --from-password-file {{ cron_restic_passwd }} ;
+      then curl -fsS -m 10 -o /dev/null https://hc-ping.com/{{ item.healthcheck_id }} ;
+      else curl -fsS -m 10 -o /dev/null https://hc-ping.com/{{ item.healthcheck_id }}/fail ; fi ; }
+      >> {{ cron_log_dir }}/{{ item.name }}.log 2>&1
+    state: present
+  loop: "{{ cron_remote_mirrors }}"
+  loop_control:
+    label: "{{ item.name }}"
+  # A REST repository's URL carries its password.
+  no_log: true
+
+# One-way (cloud -> local) pull, one cron entry per configured folder so each
+# is independently named/managed. The cloud is the source of truth: --backup-dir
+# means a file gone or changed there doesn't just vanish locally, it lands
+# in a dated trash folder first.
+- name: "Mirror cloud folders to the primary drive"
+  ansible.builtin.cron:
+    name: "Mirror cloud folder: {{ item.name }}"
+    user: "{{ ansible_user }}"
+    minute: "00"
+    hour: "02"
+    job: >
+      { curl -fsS -m 10 -o /dev/null https://hc-ping.com/{{ cloud_mirror_healthcheck_id }}/start ;
+      if mountpoint {{ cron_primary_drive }} &&
+      /usr/bin/rclone sync cloud:{{ item.remote_path }} {{ cloud_mirror_base_dir }}/{{ item.name }}
+      --backup-dir {{ cloud_trash_dir }}/{{ item.name }}/$(date +\%F)
+      {{ cron_cloud_mirror_flags }} ;
+      then curl -fsS -m 10 -o /dev/null https://hc-ping.com/{{ cloud_mirror_healthcheck_id }} ;
+      else curl -fsS -m 10 -o /dev/null https://hc-ping.com/{{ cloud_mirror_healthcheck_id }}/fail ; fi ; }
+      >> {{ cron_log_dir }}/cloud-mirror.log 2>&1
+    state: present
+  loop: "{{ cloud_mirror_folders | default([]) }}"
+  loop_control:
+    label: "{{ item.name }}"
 
 - name: "Up check"
   ansible.builtin.cron:
     name: "Up check"
-    user: "{{  ansible_user  }}"
+    user: "{{ ansible_user }}"
     minute: "*/30"
-    job: 'curl https://hc-ping.com/<hidden-id>'
+    # The touch fails on a disk that turned read-only (a dying SSD): then there
+    # is no ping, and Healthchecks.io alerts.
+    job: 'touch "$HOME/.up-check" && curl -fsS -m 10 --retry 3 https://hc-ping.com/{{ up_healthcheck_id }} > /dev/null'
     state: present
+  when: up_healthcheck_id is defined
 
-- name: Get disks
-  shell: ls /dev | grep sd | grep -v [0-9]$ | grep -v a
-  register: disks
+# --- Disk power settings ----------------------------------------------------
+# One entry that enumerates the disks when it runs, not per-disk entries with
+# /dev/sdX baked in at deploy time: the device letters are not stable (a USB
+# enclosure can re-enumerate on its own), so this stays right across renames.
 
-- name: "Disk idle"
+- name: "Install the disk power settings script"
+  ansible.builtin.template:
+    src: disk-power-settings.sh.j2
+    dest: "{{ cron_disk_power_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: "Apply the disk power settings at boot"
   ansible.builtin.cron:
-    name: Disk idle {{ item }}
+    name: "Disk power settings at boot"
     user: "root"
     special_time: reboot
-    job: sudo hdparm -B 64 /dev/{{ item }}
+    job: "{{ cron_disk_power_script }}"
     state: present
-  with_items: "{{ disks.stdout_lines }}"
 
-- name: "Disk idle constant"
+- name: "Re-apply the disk power settings periodically"
   ansible.builtin.cron:
-    name: Disk idle {{ item }}
+    name: "Disk power settings"
     user: "root"
-    minute: "*/30"
-    job: sudo hdparm -B 64 /dev/{{ item }}
+    minute: "{{ cron_disk_power_minute }}"
+    job: "{{ cron_disk_power_script }}"
     state: present
-  with_items: "{{ disks.stdout_lines }}"
-
-- name: "Disk standby"
-  ansible.builtin.cron:
-    name: Disk standby {{ item }}
-    user: "root"
-    special_time: reboot
-    job: sudo hdparm -S 64 /dev/{{ item }}
-    state: present
-  with_items: "{{ disks.stdout_lines }}"
-
-- name: "Disk standby constant"
-  ansible.builtin.cron:
-    name: Disk idle {{ item }}
-    user: "root"
-    minute: "*/30"
-    job: sudo hdparm -S 64 /dev/{{ item }}
-    state: present
-  with_items: "{{ disks.stdout_lines }}"

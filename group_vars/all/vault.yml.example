@@ -1,0 +1,31 @@
+---
+# Every secret the playbooks use, with sample values. Copy this file to
+# group_vars/all/vault.yml, put your own values in it and encrypt it:
+#
+#   cp group_vars/all/vault.yml.example group_vars/all/vault.yml
+#   ansible-vault encrypt group_vars/all/vault.yml --vault-password-file .ansible_vault_pass
+#
+# Ansible does not read this file by itself. A secret is only needed by the
+# role that uses it: for a first try with --tags, leave the others as they are.
+vault_ansible_become_password: changeme     # sudo password on the hosts
+vault_ssh_public_key: "ssh-ed25519 changeme"
+vault_pushbullet_key: changeme              # Pushbullet > Settings > Access Tokens
+
+# Caddy, and the apps behind it
+vault_cloudflare_dns_api_token: changeme
+vault_caddy_admin_password_hash: changeme   # caddy hash-password
+vault_transmission_password: changeme
+vault_vaultwarden_admin_token: changeme     # vaultwarden hash
+
+# Containers
+vault_immich_db_password: changeme
+vault_immich_api_key: changeme              # only playbooks/immich-import.yaml
+vault_postgres_root_password: changeme
+vault_netdata_claim_token: changeme         # Netdata Cloud > Add nodes
+vault_netdata_claim_rooms: changeme
+
+# Backups
+vault_restic_backup_password: changeme      # without it the backups can't be read
+vault_restic_rest_password: changeme
+vault_restic_rest_password_hash: changeme   # htpasswd -nbB server <the password>, without the "server:"
+vault_rclone_conf: ""                       # the content of ~/.config/rclone/rclone.conf

@@ -1,38 +1,43 @@
 ---
 - name: Add transmission directory
-  file:
+  ansible.builtin.file:
     state: directory
-    path: "{{ docker_dir }}/transmission" 
-    owner: "igor"
-    group: "igor"
-    mode: 0755
+    path: "{{ docker_dir }}/transmission"
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: "0755"
 
 - name: Add transmission downloads directory
-  become: yes
-  file:
+  become: true
+  ansible.builtin.file:
     state: directory
-    path: "/home/igor/transmission-daemon/downloads" 
-    owner: "igor"
-    group: "igor"
-    mode: 0777
+    path: "/home/{{ username }}/transmission-daemon/downloads"
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: "0777"
 
 - name: Copy Transmission configuration
-  template:
+  ansible.builtin.template:
     src: settings.json.j2
     dest: "{{ docker_dir }}/transmission/settings.json"
-    owner: "igor"
-    group: "igor"
+    # It holds the RPC password. The container runs as this user (PUID).
+    mode: "0600"
+    owner: "{{ username }}"
+    group: "{{ username }}"
 
 
 - name: Make sure the transmission container is created and running
-  docker_container:
+  community.docker.docker_container:
     name: "transmission"
     image: "ghcr.io/linuxserver/transmission"
-    pull: yes
+    pull: true
     networks:
       - name: docker_default
+    # Loopback only: the RPC has no auth of its own. Caddy's basic_auth on
+    # /transmission is the gate, and the *arrs use transmission:9091 on
+    # docker_default.
     ports:
-      - "9091:9091"
+      - "127.0.0.1:9091:9091"
     state: 'started'
     env:
       "PUID": "{{ guid }}"
@@ -41,6 +46,6 @@
     volumes:
       - "/etc/localtime:/etc/localtime"
       - "{{ docker_dir }}/transmission:/config"
-      - "/home/igor/transmission-daemon/downloads:/downloads"
-      - "/home/igor/mnt/sk-1000/Filmes:/sk-1000/Filmes"
+      - "/home/{{ username }}/transmission-daemon/downloads:/downloads"
+      - "/home/{{ username }}/mnt/disk3/Movies:/disk3/Movies"
     restart_policy: unless-stopped

@@ -1,0 +1,147 @@
+---
+- name: Install rsync (rrsync limits the primary's key to the stage dir)
+  ansible.builtin.apt:
+    name: rsync
+    state: present
+
+# The primary creates the key, so run the play on the primary first.
+- name: Look for the primary's sync key
+  ansible.builtin.stat:
+    path: "{{ failover_sync_key }}.pub"
+  delegate_to: "{{ failover_primary }}"
+  register: failover_sync_pub_stat
+
+- name: Warn that the primary has no sync key yet
+  ansible.builtin.debug:
+    msg: "{{ failover_primary }} has no {{ failover_sync_key }}.pub yet: run the play there first, then here again."
+  when: not failover_sync_pub_stat.stat.exists
+
+- name: Read the primary's sync key
+  ansible.builtin.slurp:
+    src: "{{ failover_sync_key }}.pub"
+  delegate_to: "{{ failover_primary }}"
+  register: failover_sync_pub
+  when: failover_sync_pub_stat.stat.exists
+
+- name: Let the primary's sync key rsync inside the stage dir, and nothing else
+  when: failover_sync_pub_stat.stat.exists
+  ansible.posix.authorized_key:
+    user: "{{ username }}"
+    key: "{{ failover_sync_pub.content | b64decode }}"
+    key_options: >-
+      command="/usr/bin/rrsync {{ failover_stage_dir }}",restrict,from="{{ lan_network }}"
+
+# The services are deployed by their own roles, created but left stopped:
+# `failover notify master` starts them on takeover. A play run while this box
+# holds the address keeps them running.
+- name: Check whether this box holds the address
+  ansible.builtin.command: ip -4 -o addr show
+  register: failover_addrs
+  changed_when: false
+  check_mode: false
+
+- name: Container state for the failover services
+  ansible.builtin.set_fact:
+    failover_container_state: "{{ 'started' if (failover_vip ~ '/') in failover_addrs.stdout else 'present' }}"
+
+- name: Vaultwarden (standby copy)
+  ansible.builtin.include_role:
+    name: vaultwarden
+  vars:
+    vaultwarden_container_state: "{{ failover_container_state }}"
+  when: "'vaultwarden' in failover_services | map(attribute='name')"
+
+# Caddy: the same internal CA root as the server's Caddy, so the standby's
+# certificates for the floating address are trusted wherever the server's are.
+- name: Create the Caddy CA directory
+  ansible.builtin.file:
+    path: "{{ docker_dir }}/caddy/data/caddy/pki/authorities/local"
+    state: directory
+    mode: "0700"
+
+- name: Read the primary's Caddy CA root
+  ansible.builtin.slurp:
+    src: "{{ docker_dir }}/caddy/data/caddy/pki/authorities/local/{{ item }}"
+  delegate_to: "{{ failover_primary }}"
+  loop:
+    - root.crt
+    - root.key
+  register: failover_ca
+  no_log: true
+
+- name: Install the CA root
+  ansible.builtin.copy:
+    content: "{{ item.content | b64decode }}"
+    dest: "{{ docker_dir }}/caddy/data/caddy/pki/authorities/local/{{ item.item }}"
+    mode: "0600"
+  loop: "{{ failover_ca.results }}"
+  no_log: true
+  register: failover_ca_files
+
+- name: Install the standby Caddyfile
+  ansible.builtin.template:
+    src: Caddyfile.standby.j2
+    dest: "{{ docker_dir }}/caddy/Caddyfile"
+    # It holds the DNS token. Caddy runs as root in its container.
+    mode: "0600"
+  register: failover_caddyfile
+
+# Caddy with the Cloudflare DNS plugin, for the Let's Encrypt certificate of
+# the failover names (failover_names): the standby can't be reached from the
+# internet either. Same build as the server's (roles/containers/caddy).
+- name: Build Caddy with the Cloudflare DNS plugin
+  ansible.builtin.include_role:
+    name: caddy
+    tasks_from: build
+  vars:
+    caddy_plugins:
+      - package: github.com/caddy-dns/cloudflare
+        module: dns.providers.cloudflare
+
+- name: Caddy (failover services only)
+  community.docker.docker_container:
+    name: caddy
+    image: caddy:2
+    pull: true
+    state: started
+    restart_policy: unless-stopped
+    network_mode: host
+    volumes:
+      - "{{ docker_dir }}/caddy/Caddyfile:/etc/caddy/Caddyfile:ro"
+      - "{{ docker_dir }}/caddy/data:/data"
+      - "{{ docker_dir }}/caddy/config:/config"
+      # Ahead of /usr/bin on the image's PATH: the binary with the plugin.
+      - "{{ docker_dir }}/caddy/bin:/usr/local/bin:ro"
+    restart: "{{ failover_caddyfile.changed or failover_ca_files.changed or caddy_build is changed }}"
+
+# A second Tailscale subnet router for the LAN, so the floating address stays
+# reachable from away while the server is down.
+- name: Enable IP forwarding for the Tailscale subnet route
+  ansible.posix.sysctl:
+    name: "{{ item }}"
+    value: "1"
+    sysctl_file: /etc/sysctl.d/99-tailscale.conf
+  loop:
+    - net.ipv4.ip_forward
+    - net.ipv6.conf.all.forwarding
+  when: failover_tailscale_route | length > 0
+
+- name: Advertise the LAN route on Tailscale
+  ansible.builtin.command: tailscale set --advertise-routes={{ failover_tailscale_route }}
+  changed_when: false
+  when: failover_tailscale_route | length > 0
+
+# keepalived must not run here before every service has a synced copy:
+# alone, the standby would take the address at once and, with nopreempt,
+# keep it when the primary comes up.
+- name: Look for a synced copy of each service
+  ansible.builtin.find:
+    paths: "{{ failover_stage_dir }}/{{ item.name }}"
+  loop: "{{ failover_services }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: failover_stage_files
+
+- name: Note whether every service has synced
+  ansible.builtin.set_fact:
+    failover_synced: "{{ failover_stage_files.results | map(attribute='matched') | min > 0 }}"

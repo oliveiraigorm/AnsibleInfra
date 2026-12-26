@@ -1,0 +1,11 @@
+#!/bin/sh
+# {{ ansible_managed }}
+{% if inventory_hostname == failover_primary %}
+# Primary: healthy while every failover service answers here.
+exec /usr/local/bin/failover healthy
+{% else %}
+# Standby: its services are stopped until it takes over, so only check that it
+# can still reach the router. A standby that lost its own cable must not
+# take the address.
+exec ping -c 1 -W 1 {{ failover_router }} >/dev/null
+{% endif %}

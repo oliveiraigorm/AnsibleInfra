@@ -1,0 +1,34 @@
+---
+- name: Add vaultwarden data directory
+  ansible.builtin.file:
+    path: "{{ docker_dir }}/{{ vaultwarden_container_name }}/data"
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: "0700"
+    state: directory
+
+- name: "Make sure the container is created and running: {{ vaultwarden_container_name }}"
+  community.docker.docker_container:
+    name: "{{ vaultwarden_container_name }}"
+    image: vaultwarden/server:latest
+    pull: true
+    # 'present' on the failover standby (roles/failover): created, not started.
+    state: "{{ vaultwarden_container_state | default('started') }}"
+    # Runs as the host user so the data dir (rsa keys included) stays readable
+    # by the restic backup, which doesn't run as root. Non-root can't bind :80,
+    # hence ROCKET_PORT.
+    user: "{{ guid }}:{{ guid }}"
+    # Loopback only: Caddy is the only way in, and only from the LAN site.
+    ports:
+      - "127.0.0.1:{{ vaultwarden_port }}:8080"
+    volumes:
+      - "{{ docker_dir }}/{{ vaultwarden_container_name }}/data:/data"
+    restart_policy: unless-stopped
+    env:
+      TZ: "{{ timezone }}"
+      ROCKET_PORT: "8080"
+      DOMAIN: "{{ vaultwarden_domain }}"
+      SIGNUPS_ALLOWED: "{{ vaultwarden_signups_allowed | string | lower }}"
+      INVITATIONS_ALLOWED: "true"
+      SHOW_PASSWORD_HINT: "false"
+      ADMIN_TOKEN: "{{ vaultwarden_admin_token }}"

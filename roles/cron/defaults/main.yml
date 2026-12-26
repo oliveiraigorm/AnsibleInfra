@@ -1,0 +1,45 @@
+---
+# Where the restic repository and the Backup/ folder live, and the restic
+# password file (roles/restic_backup writes it).
+cron_primary_drive: "/home/{{ username }}/mnt/disk1"
+cron_restic_passwd: "/home/{{ username }}/.restic/.restic_passwd"
+
+# Copies of the primary drive on other drives, one job each. Example in
+# host_vars/server. A copy is skipped, and reported as failed, when
+# less than min_free_gb (default 20) is free on the drive.
+cron_drive_mirrors: []
+# Folders of the primary drive to copy next to the restic repository.
+cron_drive_mirror_folders:
+  - Backup
+
+# Copies of the restic repository that are not on a local drive (a cloud
+# remote, a REST server), one job each. Example in host_vars/server.
+cron_remote_mirrors: []
+
+# More rclone options for the pull of the cloud folders, for example
+# --drive-skip-shortcuts with Google Drive.
+cron_cloud_mirror_flags: ""
+
+# cron discards all job output (no MTA installed), so the copy jobs write a log
+# each, in this directory.
+cron_log_dir: /var/log/backup-copies
+
+# Disk power settings, applied by {{ cron_disk_power_script }} to every spinning
+# disk currently attached (see the script for why enumeration happens at run
+# time rather than at deploy time).
+
+# APM level. 1-127 permits aggressive head parking; 128-254 does not. 254 is
+# "maximum performance, no parking" — the heads stay loaded.
+cron_disk_apm_level: 254
+
+# Standby (spin-down) timer, in hdparm's encoding: 1-240 means n*5 seconds,
+# 241-251 means (n-240)*30 minutes. 242 = 60 minutes, so the disks still park
+# when genuinely idle but stop cycling between the backup and the
+# copy jobs.
+cron_disk_standby_value: 242
+
+cron_disk_power_script: /usr/local/bin/disk-power-settings
+
+# How often the settings are re-applied. They do not survive a power cycle of
+# a USB enclosure, so re-applying on a timer is what keeps them in force.
+cron_disk_power_minute: "*/30"

@@ -5,15 +5,15 @@
     state: directory
     owner: "{{ username }}"
     group: "{{ username }}"
-    mode: 0755
+    mode: "0755"
 
 - name: Create shared Postgres network
-  docker_network:
+  community.docker.docker_network:
     name: "{{ postgres_network }}"
     state: present
 
 - name: Create shared Postgres container
-  docker_container:
+  community.docker.docker_container:
     name: "{{ postgres_container_name }}"
     image: "{{ postgres_image }}"
     pull: true
@@ -33,8 +33,8 @@
 
 - name: Wait for Postgres to accept connections
   ansible.builtin.command: "docker exec {{ postgres_container_name }} pg_isready -U {{ postgres_root_user }}"
-  register: pg_ready
-  until: pg_ready.rc == 0
+  register: postgres_ready
+  until: postgres_ready.rc == 0
   retries: 30
   delay: 2
   changed_when: false

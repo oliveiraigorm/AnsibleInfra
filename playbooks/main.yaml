@@ -1,133 +1,213 @@
 ---
-- hosts: thinkpad
+- name: Set up the server
+  hosts: servers
   become: true
 
   roles:
-      - role: roles/system
+      - role: system
         tags:
             - system
 
-      - role: roles/pushbullet
+      - role: pushbullet
         tags:
             - pushbullet
 
-      - role: roles/docker
+      - role: auto_updates
+        tags:
+            - auto_updates
+
+      - role: updates_report
+        tags:
+            - updates_report
+
+      - role: docker
         tags:
             - docker
 
-      - role: roles/cron
+      - role: firewall
+        tags:
+            - firewall
+
+      - role: mounts
+        tags:
+            - mounts
+
+      - role: cron
         tags:
             - cron
 
-      - role: roles/containers/caddy
+      - role: rclone
+        tags:
+            - rclone
+
+      - role: caddy
         tags:
             - caddy
             - containers
 
-      - role: roles/mounts
+      - role: snapotter
         tags:
-            - mounts
-
-      # - role: roles/containers/rclone-volume
-      #   tags:
-      #       - rclone
-      #       - rclone-volume
-      #       - containers
-
-      # - role: roles/rclone-service
-      #   become: no
-      #   tags:
-      #       - rclone-service
-
-      - role: roles/containers/bentopdf
-        tags:
-            - bentopdf
+            - snapotter
             - containers
 
-      - role: roles/containers/media/immich
+      - role: vaultwarden
+        tags:
+            - vaultwarden
+            - containers
+
+      - role: immich
         tags:
             - immich
             - containers
 
-      - role: roles/containers/media/plex
+      - role: plex
         tags:
             - plex
             - containers
 
-      - role: roles/containers/netdata
+      - role: netdata
         tags:
             - netdata
             - containers
 
-      - role: roles/containers/transmission
+      - role: transmission
         tags:
             - transmission
             - containers
 
-      - role: roles/containers/media/jackett
+      - role: jackett
         tags:
             - jackett
             - containers
 
-      - role: roles/containers/media/radarr
+      - role: radarr
         tags:
             - radarr
             - containers
 
-      - role: roles/containers/media/sonarr
+      - role: sonarr
         tags:
             - sonarr
             - containers
 
-      - role: roles/containers/media/prowlarr
+      - role: prowlarr
         tags:
             - prowlarr
             - containers
 
-      - role: roles/containers/media/calango
-        tags:
-            - calango
-            - containers
-
-      - role: roles/containers/media/tautulli
+      - role: tautulli
         tags:
             - tautulli
             - containers
 
-      - role: roles/containers/unifi
+      - role: unifi
         tags:
             - unifi
             - containers
 
-      - role: roles/containers/media/xteve
+      - role: xteve
         tags:
             - xteve
             - containers
 
-      - role: roles/containers/scrutiny
+      - role: scrutiny
         tags:
             - scrutiny
             - containers
 
-      - role: roles/containers/clamav
+      - role: clamav
         tags:
             - clamav
             - containers
 
-      - role: roles/containers/homer
+      - role: diun
+        tags:
+            - diun
+            - containers
+
+      - role: homer
         tags:
             - homer
             - containers
 
-      - role: roles/containers/postgres
+      - role: postgres
         tags:
             - postgres
             - containers
 
-- hosts: all
+      # After the services it fails over (vaultwarden) and caddy: keepalived and
+      # the pushes to the standby.
+      - role: failover
+        when: "'failover' in group_names"
+        tags:
+            - failover
+
+      # Last: on start, Sablier stops every container labelled for it, so the
+      # roles above must have set their labels first.
+      - role: sablier
+        tags:
+            - sablier
+            - containers
+
+- name: Set up the standby
+  hosts: standby
+  become: true
+
+  roles:
+      - role: base
+        tags:
+            - base
+
+      - role: firewall
+        tags:
+            - firewall
+
+      - role: docker
+        tags:
+            - docker
+
+      - role: pushbullet
+        tags:
+            - pushbullet
+
+      - role: auto_updates
+        tags:
+            - auto_updates
+
+      - role: updates_report
+        tags:
+            - updates_report
+
+      - role: netdata
+        tags:
+            - netdata
+            - containers
+
+      - role: restic_server
+        tags:
+            - restic_server
+            - containers
+
+      - role: failover
+        when: "'failover' in group_names"
+        tags:
+            - failover
+
+- name: Back up all hosts
+  hosts: all
   become: false
 
   roles:
-      - role: roles/restic_backup
+      # Before restic_backup, whose pre-backup step runs its script. Only on a
+      # host that backs up the `github` source.
+      - role: git_mirror
+        when: "'github' in (restic_backup_source_paths | default({}))"
+        tags:
+            - git-mirror
+            - restic-backup
+
+      # Skips hosts with no backup repository configured (e.g. the standby).
+      - role: restic_backup
+        when: restic_backup_repository is defined
         tags:
             - restic-backup

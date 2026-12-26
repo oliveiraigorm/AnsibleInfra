@@ -1,0 +1,45 @@
+# {{ ansible_managed }}
+# Floating address {{ failover_vip }} for the failover services (roles/failover).
+global_defs {
+    enable_script_security
+    script_user root
+}
+
+vrrp_script failover_check {
+    script "/usr/local/bin/failover-check"
+    interval 3
+    timeout 2
+{% if inventory_hostname == failover_primary %}
+    fall {{ failover_primary_fall }}
+{% else %}
+    fall 2
+{% endif %}
+    rise 2
+}
+
+vrrp_instance failover {
+    # Both start as BACKUP with nopreempt: the address stays where it is
+    # until that box fails. Moving it back is a manual step
+    # (playbooks/failback.yaml), after the data is copied back.
+    state BACKUP
+    nopreempt
+    interface {{ failover_interface }}
+    virtual_router_id {{ failover_vrid }}
+    priority {{ failover_priority }}
+    advert_int 1
+    unicast_src_ip {{ failover_lan_ip }}
+    unicast_peer {
+{% for h in groups['failover'] if h != inventory_hostname %}
+        {{ hostvars[h].failover_lan_ip }}
+{% endfor %}
+    }
+    virtual_ipaddress {
+        {{ failover_vip }}/24 dev {{ failover_interface }}
+    }
+    track_script {
+        failover_check
+    }
+    notify_master "/usr/local/bin/failover notify master"
+    notify_backup "/usr/local/bin/failover notify backup"
+    notify_fault "/usr/local/bin/failover notify fault"
+}

@@ -1,2 +1,10 @@
 ---
-container_name: sonarr
+sonarr_container_name: sonarr
+
+# Daily "Search All Missing" (see files/sonarr-missing-search.sh). Once a day,
+# at night: it searches every missing episode one by one, and indexers can
+# answer too many requests with a rate limit (429).
+sonarr_missing_search_script: /usr/local/bin/sonarr-missing-search
+sonarr_missing_search_log: /var/log/sonarr-missing-search.log
+sonarr_missing_search_minute: "0"
+sonarr_missing_search_hour: "6"

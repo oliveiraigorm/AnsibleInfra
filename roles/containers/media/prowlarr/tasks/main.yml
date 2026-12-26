@@ -1,9 +1,9 @@
 ---
-- name: Make sure the {{ container_name }} container is created and running
-  docker_container:
-    name: "{{ container_name }}"
+- name: "Make sure the container is created and running: {{ prowlarr_container_name }}"
+  community.docker.docker_container:
+    name: "{{ prowlarr_container_name }}"
     image: "ghcr.io/linuxserver/prowlarr"
-    pull: yes
+    pull: true
     networks:
       - name: docker_default
     ports:
@@ -15,5 +15,5 @@
       "TZ": "{{ timezone }}"
     volumes:
       - "/etc/localtime:/etc/localtime"
-      - "{{ docker_dir }}/{{ container_name }}:/config"
+      - "{{ docker_dir }}/{{ prowlarr_container_name }}:/config"
     restart_policy: unless-stopped

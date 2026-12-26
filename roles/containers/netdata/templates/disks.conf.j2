@@ -13,3 +13,19 @@ component: Disk
     delay: up 1m down 15m multiplier 1.5 max 1h
      info: disk ${label:mount_point} space utilization
        to: sysadmin
+
+# The system disk (/) earlier: when it fills up, every service stops. Only this
+# chart, so the external drives, which may be fuller, keep the limits above.
+    alarm: system_disk_space_usage
+       on: disk_space./
+    class: Utilization
+     type: System
+component: Disk
+     calc: $used * 100 / ($avail + $used)
+    units: %
+    every: 1m
+     warn: $this > (($status >= $WARNING)  ? (77) : (80))
+     crit: $this > (($status == $CRITICAL) ? (87) : (90))
+    delay: up 1m down 15m multiplier 1.5 max 1h
+     info: system disk space utilization
+       to: sysadmin

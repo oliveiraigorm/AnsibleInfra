@@ -1,9 +1,9 @@
 ---
-- name: Make sure the {{ container_name }} container is created and running
-  docker_container:
-    name: "{{ container_name }}"
+- name: "Make sure the container is created and running: {{ sonarr_container_name }}"
+  community.docker.docker_container:
+    name: "{{ sonarr_container_name }}"
     image: "ghcr.io/linuxserver/sonarr"
-    pull: yes
+    pull: true
     networks:
       - name: docker_default
     ports:
@@ -15,9 +15,55 @@
       "TZ": "{{ timezone }}"
     volumes:
       - "/etc/localtime:/etc/localtime"
-      - "{{ docker_dir }}/{{ container_name }}:/config"
-      - "/home/igor/mnt/sk-1000/Series:/sk-1000/Series"
-      - "/home/igor/mnt/wd-1000/Series:/wd-1000/Series"
-      - "/home/igor/mnt/es-500/Series:/es-500/Series"
-      - "/home/igor/transmission-daemon/downloads:/downloads"
+      - "{{ docker_dir }}/{{ sonarr_container_name }}:/config"
+      - "/home/{{ username }}/mnt/disk3/Series:/disk3/Series"
+      - "/home/{{ username }}/mnt/disk1/Series:/disk1/Series"
+      - "/home/{{ username }}/mnt/disk2/Series:/disk2/Series"
+      - "/home/{{ username }}/transmission-daemon/downloads:/downloads"
     restart_policy: unless-stopped
+
+- name: Install the Sonarr missing-episode search script
+  ansible.builtin.copy:
+    src: sonarr-missing-search.sh
+    dest: "{{ sonarr_missing_search_script }}"
+    owner: root
+    group: root
+    mode: '0755'
+  become: true
+
+- name: Create the Sonarr missing-search log file
+  ansible.builtin.file:
+    path: "{{ sonarr_missing_search_log }}"
+    state: touch
+    owner: "{{ username }}"
+    group: "{{ username }}"
+    mode: '0644'
+    modification_time: preserve
+    access_time: preserve
+  become: true
+
+- name: Install logrotate config for the Sonarr missing-search log
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/sonarr-missing-search
+    content: |
+      {{ sonarr_missing_search_log }} {
+          monthly
+          rotate 6
+          compress
+          missingok
+          notifempty
+          create 644 {{ username }} {{ username }}
+      }
+    owner: root
+    group: root
+    mode: '0644'
+  become: true
+
+- name: Search for all missing Sonarr episodes daily
+  ansible.builtin.cron:
+    name: "Sonarr: search missing episodes"
+    user: "{{ ansible_user }}"
+    minute: "{{ sonarr_missing_search_minute }}"
+    hour: "{{ sonarr_missing_search_hour }}"
+    job: "{ {{ sonarr_missing_search_script }} ; } >> {{ sonarr_missing_search_log }} 2>&1"
+    state: present

@@ -1,0 +1,19 @@
+---
+# restic's REST server: a copy of the server's restic repository on another box.
+restic_server_container_name: restic_server
+restic_server_port: 8000
+restic_server_data_dir: "{{ docker_dir }}/{{ restic_server_container_name }}"
+
+# Hard cap on everything the server stores. Past it, uploads fail with an
+# error (the mirror job alerts) instead of filling the box's disk.
+restic_server_max_size_gb: 12
+
+# One user, the box that pushes the copy (the server); password in the vault.
+restic_server_user: server
+
+# Names in the TLS certificate (restic_server_tls_dir in group_vars/all):
+# the address the server's restic_standby_repository uses, plus the host's names.
+restic_server_tls_sans:
+  - "IP:{{ failover_lan_ip | default(ansible_facts['default_ipv4']['address']) }}"
+  - "DNS:{{ inventory_hostname }}"
+  - "DNS:localhost"

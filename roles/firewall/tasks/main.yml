@@ -1,0 +1,74 @@
+---
+- name: Install ufw
+  ansible.builtin.apt:
+    name: ufw
+    state: present
+
+- name: Allow everything from trusted networks
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ item }}"
+  loop: "{{ firewall_trusted_networks }}"
+
+- name: Allow everything in on trusted interfaces
+  community.general.ufw:
+    rule: allow
+    direction: in
+    interface: "{{ item }}"
+  loop: "{{ firewall_trusted_interfaces }}"
+
+# ufw's forward policy is DROP. Tailscale's own ts-forward chain runs first
+# and already accepts this, but the subnet router and exit node shouldn't
+# depend on chain order.
+- name: Allow routing through trusted interfaces
+  community.general.ufw:
+    rule: allow
+    route: true
+    direction: "{{ item.1 }}"
+    interface: "{{ item.0 }}"
+  loop: "{{ firewall_trusted_interfaces | product(['in', 'out']) | list }}"
+
+- name: Open the public ports
+  community.general.ufw:
+    rule: allow
+    port: "{{ item.port }}"
+    proto: "{{ item.proto }}"
+  loop: "{{ firewall_public_ports }}"
+
+- name: Deny other incoming traffic
+  community.general.ufw:
+    direction: incoming
+    default: deny
+
+- name: Check whether ufw is already enabled
+  ansible.builtin.command: ufw status
+  environment:
+    LC_ALL: C
+  register: firewall_status
+  changed_when: false
+  check_mode: false
+
+# Only on the first enable: if it cuts off SSH, ufw turns itself back off in
+# 10 minutes. Cancelled below once a fresh connection gets in.
+- name: Schedule a safety ufw disable
+  ansible.builtin.command: systemd-run --on-active=10min --unit=ufw-safety-disable /usr/sbin/ufw disable
+  when: "'Status: active' not in firewall_status.stdout"
+  register: firewall_safety
+  changed_when: true
+
+- name: Enable ufw
+  community.general.ufw:
+    state: enabled
+
+- name: Drop the SSH connection
+  ansible.builtin.meta: reset_connection
+
+- name: Check that a fresh SSH connection still gets in
+  ansible.builtin.ping:
+
+# A task, not a handler: it must run right after the check above.
+- name: Cancel the safety ufw disable
+  ansible.builtin.systemd_service:
+    name: ufw-safety-disable.timer
+    state: stopped
+  when: firewall_safety is changed  # noqa: no-handler

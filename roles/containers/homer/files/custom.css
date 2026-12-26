@@ -28,6 +28,49 @@
   .columns.is-multiline.layout-vertical { column-count: 1; }
 }
 
+/* Phones: a single column with "Apps & Files" (class: apps-group in
+ * config.yml) moved to the top. Flex instead of the multi-column flow so that
+ * `order` can move it. */
+@media screen and (max-width: 768px) {
+  .columns.is-multiline.layout-vertical {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .columns.is-multiline.layout-vertical > .column.is-4:has(.apps-group) {
+    order: -1;
+  }
+}
+
 @media screen and (min-width: 769px) and (max-width: 1215px) {
   .columns.is-multiline.layout-vertical { column-count: 2; }
+}
+
+/* Three-column layout: give "Apps & Files" (class: apps-group in config.yml)
+ * its own middle column. The groups before it in config.yml stack in the left
+ * column and the groups after it in the right one. This uses a grid with
+ * explicit columns because Firefox ignores forced column breaks in the
+ * multi-column flow above. The left and right columns share row heights, so
+ * pair groups of similar height across them. */
+@media screen and (min-width: 1216px) {
+  .columns.is-multiline.layout-vertical {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-auto-flow: row dense;
+    align-items: start;
+    column-gap: 0;
+  }
+
+  .columns.is-multiline.layout-vertical > .column.is-4:has(~ .column.is-4 .apps-group) {
+    grid-column: 1;
+  }
+
+  .columns.is-multiline.layout-vertical > .column.is-4:has(.apps-group) {
+    grid-column: 2;
+    grid-row: 1 / span 10;
+  }
+
+  .columns.is-multiline.layout-vertical > .column.is-4:has(.apps-group) ~ .column.is-4 {
+    grid-column: 3;
+  }
 }

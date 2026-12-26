@@ -1,0 +1,32 @@
+---
+# Minimal base setup for a lightweight host (the standby), not the full
+# `system` role of the server: just the primary user, its SSH key, key-only login
+# and the timezone. No xrdp, BBR or media stack.
+
+- name: Set the timezone
+  community.general.timezone:
+    name: "{{ timezone }}"
+
+- name: Create the primary user
+  ansible.builtin.user:
+    name: "{{ username }}"
+    groups: sudo
+    append: true
+    shell: /bin/bash
+    create_home: true
+    # Only on first create; never rewrites an existing user's password. Its
+    # sudo password is the Ansible become password.
+    password: "{{ ansible_become_password | password_hash('sha512') }}"
+    update_password: on_create
+
+- name: Set up SSH access
+  ansible.builtin.import_tasks: ssh.yml
+
+# Healthchecks.io alerts when these pings stop: the box is down or offline.
+- name: Ping Healthchecks.io while the box is up
+  ansible.builtin.cron:
+    name: "Up check"
+    user: "{{ username }}"
+    minute: "*/30"
+    job: "curl -fsS -m 10 -o /dev/null https://hc-ping.com/{{ up_healthcheck_id }}"
+  when: up_healthcheck_id is defined

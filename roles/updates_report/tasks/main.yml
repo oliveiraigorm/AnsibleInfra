@@ -1,0 +1,19 @@
+---
+- name: Install the updates report script
+  ansible.builtin.template:
+    src: updates-report.sh.j2
+    dest: "{{ updates_report_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+
+# As a normal user: apt then can't write its cache either. The report also goes
+# to the journal (journalctl -t updates-report).
+- name: Send the updates report each week
+  ansible.builtin.cron:
+    name: "Updates report"
+    user: "{{ username }}"
+    weekday: "{{ updates_report_weekday }}"
+    hour: "{{ updates_report_hour }}"
+    minute: "{{ updates_report_minute }}"
+    job: "{{ updates_report_script }} 2>&1 | logger -t updates-report"

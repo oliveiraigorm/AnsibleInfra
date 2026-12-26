@@ -1,17 +1,49 @@
 #!/bin/bash
+# {{ ansible_managed }}
+# Send a Pushbullet note. Exits 0 once Pushbullet has accepted it. Otherwise it
+# says why on stderr and in the journal (journalctl -t pushbullet) and exits 1,
+# so a caller must not let a failed note stop its own work (`|| true`).
+# Worst case it takes about 45 s: 3 tries of 10 s, 5 and 10 s apart.
 
 if [ $# -eq 0 ]; then
 	echo "Usage: $0 <message> [title]"
 	exit
 fi
 
-MESSAGE=$1
-TITLE=$2
+ACCESS_TOKEN={{ pushbullet_key }}
+# Healthchecks.io: hears from us each hour that Pushbullet works, and at once
+# when a note is lost. Its alert must go by email, not by Pushbullet.
+PING_URL="{{ pushbullet_healthcheck_url | default('') }}"
 
-if [ $# -lt 2 ]; then
-	TITLE="`whoami`@${HOSTNAME}"
+# From cron: does Pushbullet accept the key? Sends no note. No ping when it
+# doesn't, so Healthchecks.io alerts after its grace time.
+if [ "$*" = "--check" ]; then
+	curl -fsS -m 10 --retry 3 -o /dev/null -u "$ACCESS_TOKEN:" https://api.pushbullet.com/v2/users/me &&
+		curl -fsS -m 10 --retry 3 -o /dev/null "$PING_URL"
+	exit
 fi
 
-ACCESS_TOKEN={{ pushbullet_key }}
+MESSAGE=$1
+TITLE=${2-"$(whoami)@${HOSTNAME}"}
 
-curl -s -u $ACCESS_TOKEN: -X POST https://api.pushbullet.com/v2/pushes --header 'Content-Type: application/json' --data-binary '{"type": "note", "title": "'"$TITLE"'", "body": "'"$MESSAGE"'"}' >/dev/null 2>&1 
+# Callers write line breaks as \n or as real ones; both work.
+JSON=$(python3 -I -c 'import json, sys
+title, body = (a.replace("\\n", "\n") for a in sys.argv[1:])
+print(json.dumps({"type": "note", "title": title, "body": body}))' "$TITLE" "$MESSAGE")
+
+for try in 1 2 3; do
+	CODE=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -u "$ACCESS_TOKEN:" -X POST https://api.pushbullet.com/v2/pushes \
+		--header 'Content-Type: application/json' --data-binary "$JSON")
+	RC=$?
+	case $CODE in
+		2??) exit 0 ;;
+		408 | 429) ;;
+		# Refused (bad token, bad request): trying again won't help.
+		4??) break ;;
+	esac
+	[ "$try" -lt 3 ] && sleep $((try * 5))
+done
+
+logger -s -t pushbullet -p user.err "note NOT sent (HTTP ${CODE:-none}, curl exit $RC): $TITLE"
+[ -n "$PING_URL" ] && curl -fsS -m 10 -o /dev/null --data-raw "a note was not sent (HTTP ${CODE:-none})" "$PING_URL/fail"
+exit 1
